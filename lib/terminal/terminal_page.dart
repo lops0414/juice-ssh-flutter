@@ -100,15 +100,11 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `SystemUiMode.edgeToEdge`。而直接设窗口属性有效：原版终端页实测 y0..127 =
   /// `(7,54,66)` = 终端配色的 ANSI 0。详见 `lib/app/system_ui.dart`。
   Color? _terminalStatusBarColor;
-  Color? _appStatusBarColor;
 
   /// @brief 把状态栏切成当前终端配色的 ANSI 0；颜色没变时不重复过通道。
   void _syncStatusBar() {
     if (!mounted) return;
-    // 这一行**必须**留在连接中早退之前：页面销毁时要靠它把状态栏交还给应用配色。
-    // 早退把它跳过去过 —— 结果是你连上一次再返回首页，状态栏一直停在终端的
-    // 青绿色（用户实测的回归，2026-10-25 00:47）。
-    _appStatusBarColor = Theme.of(context).primaryColor;
+
     // 连接中这一屏原版状态栏是黑的（原版截图实测 #000），终端主题色只在连上后
     // 使用。之前用 AnnotatedRegion 无效 —— 状态栏是走平台通道设的，必须在这里
     // 抢在主题色之前写黑。
@@ -371,11 +367,10 @@ class _TerminalPageState extends State<TerminalPage> {
     _terminalController.dispose();
     _terminalFocus.dispose();
     _terminalScroll.dispose();
-    // 状态栏交还给应用配色：终端自己的底色只属于这个页面。
-    final restore = _appStatusBarColor;
-    if (restore != null) {
-      JuiceSystemUi.setStatusBar(restore);
-    }
+    // 状态栏交还给应用配色。用 `JuiceFixedColors.primaryDarker`（#D5BA31）而不是
+    // `Theme.of(context).primaryColor` —— 后者不是原版 `colorPrimaryDark` 的值，
+    // 用户实测"回首页没沉浸"就是这个原因（原版主界面状态栏 = (213,186,49)）。
+    unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.primaryDarker));
     super.dispose();
   }
 

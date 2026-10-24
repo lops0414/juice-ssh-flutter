@@ -19,6 +19,7 @@ import 'debug/diag_probe.dart';
 /// 初始化完成后再切到真正的应用。
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
   runApp(const JuiceBootstrap());
 }
 

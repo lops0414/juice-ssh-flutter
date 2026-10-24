@@ -193,6 +193,11 @@ class JuicePalette {
 
 /// @brief 原版里与主题无关的固定颜色，散落在 `res/values/colors.xml`。
 abstract final class JuiceFixedColors {
+  /// @brief `@color/primary_darker` —— 原版 `colorPrimaryDark`，也就是主界面状态栏底色。
+  ///
+  /// 真机实测原版主界面状态栏 = `(213,186,49)`；退出终端时用它交还状态栏配色。
+  static const Color primaryDarker = Color(0xFFD5BA31);
+
   /// @brief `@color/titlebar_background`
   static const Color titlebarBackground = Color(0xC1000000);
 
