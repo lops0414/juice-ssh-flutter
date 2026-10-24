@@ -269,6 +269,9 @@ class TerminalSessionController extends ChangeNotifier {
       '正在进行主机密钥交换': 'kex: exchanging host keys',
       '正在打开终端': 'channel: requesting pty and shell',
     };
+    if (message.startsWith('已解析 ')) {
+      return 'ssh_connect: resolved ${message.substring(4)}';
+    }
     if (message.startsWith('正在连接 ')) {
       return 'ssh_connect: connecting to ${message.substring(5)}';
     }

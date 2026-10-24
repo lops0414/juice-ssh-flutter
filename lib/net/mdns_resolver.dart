@@ -27,9 +27,9 @@ class MdnsResolver {
 
   /// @brief 单次查询等待应答的时长。
   ///
-  /// 局域网应答是毫秒级的；350ms 已经足够，超过就说明这台机器没在应答，
+  /// 局域网应答是毫秒级的；120ms 已经足够，超过就说明这台机器没在应答，
   /// 继续等只是拖慢界面（系统解析器就是吃了这个亏）。
-  static const Duration _queryTimeout = Duration(milliseconds: 350);
+  static const Duration _queryTimeout = Duration(milliseconds: 120);
 
   /// @brief 缓存：host → (地址, 过期时间)。
   static final Map<String, _CacheEntry> _cache = <String, _CacheEntry>{};
@@ -65,41 +65,46 @@ class MdnsResolver {
     _inflight.clear();
   }
 
-  /// @brief 发一条 A 记录查询并解析首个应答。
+  /// @brief 发一条 A 记录查询并解析首个应答（超时/无应答返回 null）。
   static Future<String?> _query(String host) async {
     RawDatagramSocket? socket;
     try {
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      socket.broadcastEnabled = true;
       final completer = Completer<String?>();
-      final subscription = socket.listen(
+      late StreamSubscription<RawSocketEvent> subscription;
+
+      // 收尾只做一次：写缓存、完成 future、关 socket。
+      // 注意**不要 await subscription.cancel()** —— RawDatagramSocket 的 cancel
+      // 可能要等到 socket 关闭才完成，await 它会把自己锁死（实测测试直接挂 30s）。
+      void finish(String? address, {int ttl = 0}) {
+        if (!completer.isCompleted) {
+          if (address != null) _store(host, address, ttl);
+          completer.complete(address);
+        }
+        unawaited(subscription.cancel());
+        socket?.close();
+      }
+
+      subscription = socket.listen(
         (event) {
           if (event != RawSocketEvent.read) return;
           final datagram = socket?.receive();
           if (datagram == null) return;
           final parsed = _parseResponse(datagram.data, host);
-          if (parsed != null && !completer.isCompleted) {
-
-            completer.complete(parsed.address);
-            _store(host, parsed.address, parsed.ttl);
-          }
+          if (parsed != null) finish(parsed.address, ttl: parsed.ttl);
         },
-        onError: (_) {
-          if (!completer.isCompleted) completer.complete(null);
-        },
+        onError: (_) => finish(null),
+        onDone: () => finish(null),
+        cancelOnError: true,
       );
       socket.send(_buildQuery(host), InternetAddress(_multicastGroup), _mdnsPort);
-      await Future<void>.delayed(_queryTimeout);
-      await subscription.cancel();
-      if (!completer.isCompleted) completer.complete(null);
+      Timer(_queryTimeout, () => finish(null));
       return await completer.future;
     } catch (_) {
-      return null;
-    } finally {
       socket?.close();
+      return null;
     }
   }
-
   /// @brief 写缓存，TTL 夹在 30s–300s。
   static void _store(String host, String address, int ttlSeconds) {
     final ttl = ttlSeconds.clamp(30, 300);
@@ -119,7 +124,10 @@ class MdnsResolver {
       builder.add(bytes);
     }
     builder.addByte(0); // 名字结束
-    builder.add(<int>[0, 1, 0, 1]); // type=A, class=IN
+    // type=A、class=IN **带 QU 位**（0x8001）：请求应答方**单播**回我们的临时端口。
+    // 不带 QU 时应答按 mDNS 规范组播到 224.0.0.251:5353，而 Android 上没有
+    // WifiManager MulticastLock 的应用收不到组播（查询只会白等到超时）。
+    builder.add(<int>[0, 1, 0x80, 0x01]);
     return builder.toBytes();
   }
 

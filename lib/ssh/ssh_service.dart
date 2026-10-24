@@ -379,6 +379,10 @@ class SshConnector {
       // ~2s 超时才返回、且不缓存（真机实测 opi.local 稳定 2052–2070ms，
       // 同机器 IP 只要 20–27ms）。解析到 IPv4 就直接连它，拿不到再回退系统解析。
       final mdnsAddress = await MdnsResolver.resolve(connection.address);
+      if (mdnsAddress != null) {
+        // 让连接中的日志能看出 mDNS 是否生效（否则只能靠体感）。
+        onProgress?.call('已解析  → ');
+      }
       final socket = await SSHSocket.connect(
         mdnsAddress ?? connection.address,
         connection.port,

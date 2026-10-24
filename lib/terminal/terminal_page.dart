@@ -1662,16 +1662,19 @@ class _ConnectingView extends StatelessWidget {
               ),
             ),
             const Spacer(flex: 32),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
+            // Center + mainAxisSize.min：让「环 + 主机名」作为一个整体居中，
+            // 不依赖任何固定宽度（任意屏幕尺寸/字号/主机名长度都居中）。
+            Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
                 // 环必须用可见的浅灰：上一版用的 loadingScreenEnd（#090909）
                 // 在黑底上等于没画 —— 用户实测「左边没有旋转圆圈」，而且它占位
                 // 还把主机名挤得不在屏幕中间。
                 // 缺口环 + 一直旋转：原版的指示器是**动态转的**（形状是缺口环），
                 // 不是静止的画在那里。
                 const _SpinningRing(),
-                const SizedBox(width: 10),
+                const SizedBox(width: 9),
                 Text(
                   host,
                   style: const TextStyle(
@@ -1680,7 +1683,8 @@ class _ConnectingView extends StatelessWidget {
                     fontStyle: FontStyle.italic,
                   ),
                 ),
-              ],
+                ],
+              ),
             ),
             const Spacer(flex: 200),
             // 底部是**实时滚动**的握手日志：原版那里显示的 libssh 文本是握手过程

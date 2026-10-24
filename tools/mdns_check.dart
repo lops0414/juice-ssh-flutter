@@ -9,7 +9,7 @@ Future<void> main(List<String> args) async {
     final sw = Stopwatch()..start();
     final ip = await MdnsResolver.resolve(host);
     sw.stop();
-    print('  ${host} -> ${ip ?? "(未解析)"}  ${sw.elapsedMilliseconds}ms  (第 ${i + 1} 次, 已清缓存)');
+    print('  $host -> ${ip ?? "(未解析)"}  ${sw.elapsedMilliseconds}ms  (第 ${i + 1} 次, 已清缓存)');
   }
   final sw2 = Stopwatch()..start();
   await MdnsResolver.resolve(host);
