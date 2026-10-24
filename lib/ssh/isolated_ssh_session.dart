@@ -153,6 +153,7 @@ class _SshWorker {
           .toList(growable: false);
 
       final session = await SshConnector.connect(
+        mdnsAddress: config['mdnsAddress'] as String?,
         connection: connection,
         identities: identities,
         hostKeyStore: _RemoteHostKeyStore(this),
@@ -525,6 +526,8 @@ class IsolateSshSession implements SshSession {
     Duration timeout = const Duration(seconds: 30),
     List<PortForward> portForwards = const <PortForward>[],
     String disconnectLabel = 'Disconnect',
+    /// UI isolate 预先解析好的 mDNS 地址（.local 才有）。
+    String? mdnsAddress,
   }) async {
     final receivePort = ReceivePort();
     final isolate = await Isolate.spawn<SendPort>(
@@ -553,6 +556,7 @@ class IsolateSshSession implements SshSession {
         'portForwards':
             portForwards.map(_forwardToMap).toList(growable: false),
         'disconnectLabel': disconnectLabel,
+        'mdnsAddress': mdnsAddress,
       },
     );
     return session;

@@ -325,6 +325,8 @@ class SshConnector {
     required HostKeyConfirm onHostKey,
     required CredentialPrompt onPassword,
     ProgressReport? onProgress,
+    /// UI isolate 预先解析好的 mDNS 地址（.local 才有）；为 null 时回退主机名。
+    String? mdnsAddress,
     String terminalType = 'xterm-256color',
     int columns = 80,
     int rows = 24,
@@ -378,9 +380,9 @@ class SshConnector {
       // `.local` 只读缓存（同步、零等待）：命中就直接连 IP，命不中照旧交给系统
       // 解析 —— 即改动前的行为。缓存由两处填充：首页空闲时的 mDNS 预取，以及
       // 首次连上之后后台跑一次系统解析并记住结果。
-      // 注意：SSH 跑在独立 isolate 里，**看不到** UI isolate 写的静态缓存。
-      // 这里读的是本 isolate 自己的缓存；跨 isolate 传参是下一轮的改造点。
-      final cachedAddress = MdnsResolver.lookupCached(connection.address);
+      // 优先用 UI isolate 预解析好的地址（它才看得到首页空闲预热写的缓存）。
+      final cachedAddress =
+          mdnsAddress ?? MdnsResolver.lookupCached(connection.address);
       if (cachedAddress != null) {
         onProgress?.call('已解析 to $cachedAddress');
       }

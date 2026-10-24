@@ -8,6 +8,7 @@ import 'package:xterm/xterm.dart';
 import '../app/settings_controller.dart';
 import '../data/models.dart';
 import '../debug/diag_probe.dart';
+import '../net/mdns_resolver.dart';
 import '../ssh/isolated_ssh_session.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
@@ -404,6 +405,8 @@ class TerminalSessionController extends ChangeNotifier {
         agentForwarding: settings.sshAgentForwarding,
         portForwards: portForwards,
         disconnectLabel: disconnectLabel,
+        // SSH 跑在独立 isolate 里，UI 侧解析好的地址必须显式传过去。
+        mdnsAddress: MdnsResolver.lookupCached(connection.address),
       );
       DiagProbe.mark('ssh connect returned');
 
