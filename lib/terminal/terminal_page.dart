@@ -105,6 +105,10 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 把状态栏切成当前终端配色的 ANSI 0；颜色没变时不重复过通道。
   void _syncStatusBar() {
     if (!mounted) return;
+    // 这一行**必须**留在连接中早退之前：页面销毁时要靠它把状态栏交还给应用配色。
+    // 早退把它跳过去过 —— 结果是你连上一次再返回首页，状态栏一直停在终端的
+    // 青绿色（用户实测的回归，2026-10-25 00:47）。
+    _appStatusBarColor = Theme.of(context).primaryColor;
     // 连接中这一屏原版状态栏是黑的（原版截图实测 #000），终端主题色只在连上后
     // 使用。之前用 AnnotatedRegion 无效 —— 状态栏是走平台通道设的，必须在这里
     // 抢在主题色之前写黑。
@@ -112,7 +116,6 @@ class _TerminalPageState extends State<TerminalPage> {
       JuiceSystemUi.setStatusBar(Colors.black, lightIcons: true);
       return;
     }
-    _appStatusBarColor = Theme.of(context).primaryColor;
     // 状态栏底色取**终端配色自己的背景色**（就是 `TerminalView` 画出来的那块画布色），
     // 于是状态栏与终端连成一片（用户要的"沉浸"）。
     // 此前取的是 ANSI 0（`surfaceTheme.black`，比画布深一档 = `#073642` vs `#254E59`），
