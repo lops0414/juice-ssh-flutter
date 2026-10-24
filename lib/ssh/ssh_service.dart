@@ -378,11 +378,9 @@ class SshConnector {
       // `.local` 只读缓存（同步、零等待）：命中就直接连 IP，命不中照旧交给系统
       // 解析 —— 即改动前的行为。缓存由两处填充：首页空闲时的 mDNS 预取，以及
       // 首次连上之后后台跑一次系统解析并记住结果。
-      // 注意：SSH 跑在**独立 isolate** 里，UI isolate 写的静态缓存这里看不到 ——
-      // 所以解析结果必须由调用方**显式传进来**（resolvedAddress）。本 isolate 里
-      // 自己的缓存只作为兜底。
-      final cachedAddress =
-          resolvedAddress ?? MdnsResolver.lookupCached(connection.address);
+      // 注意：SSH 跑在独立 isolate 里，**看不到** UI isolate 写的静态缓存。
+      // 这里读的是本 isolate 自己的缓存；跨 isolate 传参是下一轮的改造点。
+      final cachedAddress = MdnsResolver.lookupCached(connection.address);
       if (cachedAddress != null) {
         onProgress?.call('已解析 to $cachedAddress');
       }
