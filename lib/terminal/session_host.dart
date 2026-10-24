@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
+import 'keep_alive.dart';
 import 'terminal_session.dart';
 
 /// @brief 进程级的活动会话宿主。
@@ -46,6 +49,7 @@ class SessionHost extends ChangeNotifier {
     _sessions[connectionId] = controller;
     controller.addListener(notifyListeners);
     notifyListeners();
+    _syncKeepAlive();
     return (controller: controller, created: true);
   }
 
@@ -55,8 +59,14 @@ class SessionHost extends ChangeNotifier {
     if (controller == null) return;
     controller.removeListener(notifyListeners);
     notifyListeners();
+    _syncKeepAlive();
     await controller.disconnect();
     controller.dispose();
+  }
+
+  /// @brief 把当前活跃会话数同步给前台服务（>0 起常驻通知保活，=0 撤掉）。
+  void _syncKeepAlive() {
+    unawaited(TerminalKeepAlive.sync(_sessions.length));
   }
 
   /// @brief 回收全部会话（测试或退出时用）。

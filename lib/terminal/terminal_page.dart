@@ -17,6 +17,7 @@ import '../data/models.dart';
 import '../debug/diag_probe.dart';
 import '../ssh/ssh_service.dart';
 import '../widgets/juice_alert_dialog.dart';
+import '../widgets/keep_alive_dialog.dart';
 import '../widgets/juice_dialogs.dart';
 import '../widgets/juice_popup_menu.dart';
 import 'bell_notifications.dart';
@@ -240,6 +241,9 @@ class _TerminalPageState extends State<TerminalPage> {
       );
     };
     _controller.addListener(_onSessionChanged);
+
+    // 连接建成后提示一次「放行后台」（原版在后台运行前的说明对话框同作用）。
+    _controller.addListener(_maybeHintKeepAlive);
     // 记录用户是否贴在底部：只有贴底时才在视口尺寸变化后重新贴底，
     // 用户在翻历史时不要被打断。
     _terminalScroll.addListener(() {
@@ -330,6 +334,16 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   /// @brief 页面销毁：解除交互回调与按键拦截，只脱离而不销毁会话。
+  /// @brief 连接建成时提示一次后台放行；已放行或本次已提示过则静默。
+  void _maybeHintKeepAlive() {
+    if (_controller.state != TerminalSessionState.connected) return;
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(maybeShowKeepAliveHint(context));
+    });
+  }
+
   @override
   void dispose() {
     WakelockPlus.disable();

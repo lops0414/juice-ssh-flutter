@@ -137,6 +137,52 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+        // 会话保活：前台服务 + 电池优化白名单。
+        //
+        // 为什么需要：真机实测连上后按 HOME，ColorOS 会把进程压成 cached 直接杀掉
+        // （Killing ... (adj 910): stop ... due to o-stop(40)，
+        // reason=13 (OTHER KILLS BY SYSTEM)），会话随之消失。前台服务的常驻通知
+        // 让系统不把本进程当可回收缓存 —— 原版 JuiceSSH「保持后台」同理。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "juicessh/keepalive",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> {
+                    val intent = Intent(this, TerminalKeepAliveService::class.java).apply {
+                        putExtra(
+                            TerminalKeepAliveService.EXTRA_TITLE,
+                            call.argument<String>("title"),
+                        )
+                        putExtra(
+                            TerminalKeepAliveService.EXTRA_TEXT,
+                            call.argument<String>("text"),
+                        )
+                    }
+                    startForegroundService(intent)
+                    // 常驻通知需要 POST_NOTIFICATIONS；缺权限时系统会静默丢弃通知，
+                    // 但前台服务本身仍然生效。
+                    requestNotificationPermission()
+                    result.success(null)
+                }
+                "stop" -> {
+                    stopService(Intent(this, TerminalKeepAliveService::class.java))
+                    result.success(null)
+                }
+                "ignoringBatteryOptimizations" -> {
+                    val pm = getSystemService(android.os.PowerManager::class.java)
+                    result.success(pm?.isIgnoringBatteryOptimizations(packageName) ?: false)
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    result.success(requestIgnoreBatteryOptimizations())
+                }
+                "openBatterySettings" -> {
+                    result.success(openAppDetailSettings())
+                }
+                else -> result.notImplemented()
+            }
+        }
+
         val methodChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             CHANNEL_NAME,
@@ -235,6 +281,39 @@ class MainActivity : FlutterActivity() {
     // `x_terminal_bells` = "%d terminal bells"（多条时换成计数文案）。
     private val bellChannelId = "terminal_bell"
     private val bellNotificationId = 9001
+
+    /// @brief 申请忽略电池优化（系统弹「允许应用在后台运行？」）。
+    ///
+    /// ColorOS 的「完全允许后台行为」对第三方应用就是这道授权；拿不到时退回到
+    /// 应用详情页，由用户手动改（见 openAppDetailSettings）。
+    private fun requestIgnoreBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        val pm = getSystemService(android.os.PowerManager::class.java) ?: return false
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return true
+        val intent = Intent(
+            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        ).setData(Uri.parse("package:" + packageName))
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            openAppDetailSettings()
+        }
+    }
+
+    /// @brief 打开本应用的系统详情页（电池/自启动等开关都在它的下一级）。
+    private fun openAppDetailSettings(): Boolean {
+        return try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:" + packageName))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun showBell(title: String, text: String) {
         // 按需建渠道 + 请求授权（原因见 configureFlutterEngine 里的注释）。
