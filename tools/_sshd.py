@@ -50,6 +50,21 @@ BANNER = (
 if '--many-lines' in sys.argv:
     BANNER += ''.join('scroll line %02d\r\n' % i for i in range(1, 61))
 
+# 第 349 轮：`--burst N` 在样本后立刻灌 N 行 tree 风格输出，末尾再发一行
+# `##BURST-DONE##` 作为结束标记。用于复现"大量输出（输入 tree）时卡住/掉线"：
+# 数据量足够大时 paramiko 的 `sendall` 会被 SSH 通道窗口反向卡住，正好把
+# "客户端有没有在流式消费"这件事测出来。
+_BURST_LINES = 0
+if '--burst' in sys.argv:
+    _BURST_LINES = int(sys.argv[sys.argv.index('--burst') + 1])
+BURST_PAYLOAD = b''
+if _BURST_LINES:
+    _burst_text = ''.join(
+        '\u2502   \u251c\u2500\u2500 burst-%06d-%s.txt\r\n'
+        % (i, 'x' * 20) for i in range(_BURST_LINES)
+    )
+    BURST_PAYLOAD = _burst_text.encode('utf-8') + b'##BURST-DONE##\r\n'
+
 
 # 宿主密钥**固定**下来。早期这里是 `paramiko.RSAKey.generate(2048)`，每次重启
 # 服务端指纹都变，客户端于是每次都弹「Host Verification」（Public key has
@@ -314,6 +329,11 @@ def _session_loop(channel, tag: str) -> None:
     """会话通道：先吐固定的 ANSI 样本，再回显。"""
     print('%s 已发样本横幅（%d 字节）' % (tag, len(BANNER)), flush=True)
     channel.sendall(BANNER)
+    if BURST_PAYLOAD:
+        for i in range(0, len(BURST_PAYLOAD), 32768):
+            channel.sendall(BURST_PAYLOAD[i:i + 32768])
+        print('%s 已灌 %d 行 / %d 字节（tree 风格，末尾带 ##BURST-DONE##）'
+              % (tag, _BURST_LINES, len(BURST_PAYLOAD)), flush=True)
     # `--mouse-tracking`：让远端开鼠标上报（DECSET ?1002h），用于验证"交互模式下把
     # 竖向滑动转发成滚轮"。app 端此时应发出 `ESC [ M <code+32> <col+32> <row+32>`
     # （本脚本会把收到的原始字节打进日志），且**回滚缓冲不应滚动**。
