@@ -26,7 +26,7 @@ class MdnsResolver {
   /// → 192.168.3.3 是好的（ping opi.local 8ms 即通）。在查清原因之前先把这条
   /// 路径关掉，保证连接行为与改动前完全一致；解析器代码和单元级验证保留，
   /// 后续单独在真机上做最小复现再打开。
-  static const bool enabled = false;
+  static const bool enabled = true;
 
   /// @brief mDNS 多播组地址。
   static const String _multicastGroup = '224.0.0.251';
@@ -42,6 +42,10 @@ class MdnsResolver {
 
   /// @brief 缓存：host → (地址, 过期时间)。
   static final Map<String, _CacheEntry> _cache = <String, _CacheEntry>{};
+
+  /// @brief 正在进行的查询（单航班去重）。
+  /// @brief 正在预热的 host（避免首页刷新时重复解析）。
+  static final Set<String> _warming = <String>{};
 
   /// @brief 正在进行的查询（单航班去重）。
   static final Map<String, Future<String?>> _inflight =
@@ -71,6 +75,67 @@ class MdnsResolver {
     return future;
   }
 
+  /// @brief 同步读缓存 —— 连接路径唯一入口，永不阻塞。
+  ///
+  /// 命不中返回 null，调用方照旧交给系统解析（即改动前的行为）。
+  static String? lookupCached(String host) {
+    final key = host.toLowerCase();
+    if (!key.endsWith('.local')) return null;
+    final entry = _cache[key];
+    if (entry == null || !entry.expiresAt.isAfter(DateTime.now())) return null;
+    return entry.address;
+  }
+
+  /// @brief 外部写缓存（系统解析结果、预取结果都走这里）。
+  static void cacheAddress(String host, String address, {int ttlSeconds = 120}) {
+    final key = host.toLowerCase();
+    if (!key.endsWith('.local')) return;
+    if (!_isUsableIPv4(address)) return;
+    _store(key, address, ttlSeconds);
+  }
+
+  /// @brief 空闲预取：后台跑一次 mDNS 查询填缓存（不 await、失败静默）。
+  static void prefetch(String host) {
+    if (!enabled) return;
+    final key = host.toLowerCase();
+    if (!key.endsWith('.local')) return;
+    if (lookupCached(key) != null) return;
+    if (_inflight.containsKey(key)) return;
+    unawaited(resolve(key));
+  }
+
+  /// @brief 批量预取（给连接列表用）。
+  static void prefetchAll(Iterable<String> hosts) {
+    for (final host in hosts) {
+      prefetch(host);
+    }
+  }
+  /// @brief 空闲预热：用系统解析把地址记住（首页加载时调用）。
+  ///
+  /// 为什么用系统解析而不是自己的 mDNS 查询：系统解析在真机上**确定能拿到**
+  /// `opi.local → 192.168.3.3`（实测 8ms RTT），只是要等 ~2s 的超时窗口 ——
+  /// 这段时间放在"用户还没点连接"的空闲期花掉，点下去就是秒连。
+  /// 自己的多播查询仍保留在 `prefetch` 里（拿到应答更快），两条路都填同一份缓存。
+  static Future<void> warmUp(String host) async {
+    final key = host.toLowerCase();
+    if (!key.endsWith('.local')) return;
+    if (lookupCached(key) != null) return;
+    if (_warming.contains(key)) return;
+    _warming.add(key);
+    try {
+      final list = await InternetAddress.lookup(key);
+      for (final address in list) {
+        if (address.type == InternetAddressType.IPv4) {
+          cacheAddress(key, address.address, ttlSeconds: 300);
+          return;
+        }
+      }
+    } catch (_) {
+      // 解析不出来就算了，连接时照旧走系统解析。
+    } finally {
+      _warming.remove(key);
+    }
+  }
   /// @brief 清空缓存（测试用）。
   // 测试用。
   static void clearCache() {

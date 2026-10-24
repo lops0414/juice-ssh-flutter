@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../app/i18n.dart';
 import '../app/juice_theme.dart';
 import '../data/juice_database.dart';
+import '../net/mdns_resolver.dart';
 import '../data/models.dart';
 import '../debug/diag_probe.dart';
 import '../terminal/session_args.dart';
@@ -91,6 +92,13 @@ class _MainScreenState extends State<MainScreen> {
   Future<void> _load() async {
     try {
       final connections = await _db.connections();
+      // 空闲预热：把 .local 连接现在就在后台解析好（用户还没点连接），
+      // 点下去就是秒连 —— Windows 的 mDNSResponder 也是这么提前缓存应答的。
+      for (final connection in connections) {
+        if (connection.address.toLowerCase().endsWith('.local')) {
+          unawaited(MdnsResolver.warmUp(connection.address));
+        }
+      }
       final counters = await _db.connectionCounters();
 
       final byId = {for (final c in connections) c.id: c};

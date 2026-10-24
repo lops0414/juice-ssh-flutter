@@ -404,6 +404,8 @@ class TerminalSessionController extends ChangeNotifier {
         agentForwarding: settings.sshAgentForwarding,
         portForwards: portForwards,
         disconnectLabel: disconnectLabel,
+        // SSH 在独立 isolate 里拨号，UI 侧解析好的地址必须显式传过去。
+        resolvedAddress: MdnsResolver.lookupCached(connection.address),
       );
       DiagProbe.mark('ssh connect returned');
 

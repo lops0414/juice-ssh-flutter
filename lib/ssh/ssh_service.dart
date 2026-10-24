@@ -375,35 +375,37 @@ class SshConnector {
 
       onProgress?.call('正在连接 ${connection.address}:${connection.port}');
 
-      // .local 自己解析：Android 系统解析器每次都要走完整 mDNS 查询并等
-      // ~2s 超时才返回、且不缓存（真机实测 opi.local 稳定 2052–2070ms，
-      // 同机器 IP 只要 20–27ms）。解析到 IPv4 就直接连它，拿不到再回退系统解析。
-      final mdnsAddress = MdnsResolver.enabled
-          ? await MdnsResolver.resolve(connection.address)
-          : null;
-      if (mdnsAddress != null) {
-        // 让连接中的日志能看出 mDNS 是否生效（否则只能靠体感）。
-        onProgress?.call('已解析  → ');
+      // `.local` 只读缓存（同步、零等待）：命中就直接连 IP，命不中照旧交给系统
+      // 解析 —— 即改动前的行为。缓存由两处填充：首页空闲时的 mDNS 预取，以及
+      // 首次连上之后后台跑一次系统解析并记住结果。
+      // 注意：SSH 跑在**独立 isolate** 里，UI isolate 写的静态缓存这里看不到 ——
+      // 所以解析结果必须由调用方**显式传进来**（resolvedAddress）。本 isolate 里
+      // 自己的缓存只作为兜底。
+      final cachedAddress =
+          resolvedAddress ?? MdnsResolver.lookupCached(connection.address);
+      if (cachedAddress != null) {
+        onProgress?.call('已解析 to $cachedAddress');
       }
       SSHSocket socket;
       try {
         socket = await SSHSocket.connect(
-          mdnsAddress ?? connection.address,
+          cachedAddress ?? connection.address,
           connection.port,
           timeout: timeout,
         );
       } catch (_) {
-        // mDNS 给出的地址连不上（缓存过期 / 应答里混了别的记录 / 该地址不可达）：
-        // 回退按主机名交给系统解析，绝不让"加速"把原本能连的机器连不上。
-        if (mdnsAddress == null) rethrow;
-        onProgress?.call('已解析  →  不可达，回退系统解析');
+        if (cachedAddress == null) rethrow;
+        // 缓存过期/地址已变：回退按主机名连，绝不让缓存把能连的机器连不上。
         socket = await SSHSocket.connect(
           connection.address,
           connection.port,
           timeout: timeout,
         );
       }
-
+      if (cachedAddress == null) {
+        // 首次（或缓存过期后）：连上之后在后台记住解析结果，下一次就是秒连。
+        unawaited(MdnsResolver.warmUp(connection.address));
+      }
       String? passwordUsed = password;
 
       // 连接超时闸门：只统计"没人等你"的时间。主机密钥确认、密码、两步验证码
