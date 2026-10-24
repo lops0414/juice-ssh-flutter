@@ -510,12 +510,19 @@ class _HomeCard extends StatelessWidget {
     } else {
       final height = contentHeight ?? 0;
       // MainActivity 把 itemContent 的 padding 改成 left0 / top16dp / right0 /
-      // bottom8dp，并加了 -20dp 的 marginTop，让内嵌列表紧贴卡片标题。
+      // bottom8dp，并加了 **-20dp 的 marginTop**（见上面对 contentHeight 的说明）。
       //
-      // 这里必须用 `Transform.translate`（绘制与命中测试一起平移），**不能**用
-      // `OverflowBox`：OverflowBox 只影响绘制、不影响命中测试，内容被画到父盒之外
-      // 后，手指按"看到的那一行"点下去会落到别的行上。真机实测就是这个症状 ——
-      // 「常用」里点第一条 192.168.3.3 毫无反应，点第二条 diag 却去连 192.168.3.3。
+      // 三个约束必须同时满足，缺一个就会出真机上看得到的 bug：
+      //
+      // 1. **内容要按完整高度绘制**（`OverflowBox(maxHeight: height)`）。内嵌列表是
+      //    两行 × 55dp + 上下 16/8dp = 134dp，而卡片整体只给了 114dp；把内容压进
+      //    114dp 会把第二行的第二行文字裁掉（用户实测：「常用」内容像素不完整）。
+      // 2. **卡片总高要少 20dp**（SizedBox 只占 height-20）。
+      // 3. **命中测试必须和看到的行对齐**：`OverflowBox` 只改绘制不改命中，
+      //    光靠它会让手指按到的行和看到的行错开整整一行（真机实测：点第一条
+      //    192.168.3.3 毫无反应、点视觉上的第二条 diag 却去连第一条）。
+      //    `Transform.translate` 会同时平移绘制与命中，所以把整个内容区连同
+      //    OverflowBox 一起平移 -20dp 就一致了。
       body = Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -524,9 +531,13 @@ class _HomeCard extends StatelessWidget {
             offset: const Offset(0, -20),
             child: SizedBox(
               height: height - 20,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 16, bottom: 8),
-                child: content,
+              child: OverflowBox(
+                alignment: Alignment.topCenter,
+                maxHeight: height,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 16, bottom: 8),
+                  child: content,
+                ),
               ),
             ),
           ),
