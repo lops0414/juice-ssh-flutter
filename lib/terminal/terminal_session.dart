@@ -211,7 +211,7 @@ class TerminalSessionController extends ChangeNotifier {
   StreamSubscription<String>? _outputSubscription;
 
   /// @brief 本次会话的端口转发运行时，会话建立后创建、断开时回收。
-  PortForwardService? _forwardService;
+  PortForwardControl? _forwardService;
 
   /// @brief 当前会话状态，初始为 [TerminalSessionState.connecting]。
   TerminalSessionState _state = TerminalSessionState.connecting;
@@ -346,25 +346,8 @@ class TerminalSessionController extends ChangeNotifier {
         notifyListeners();
       }
 
-      final SshSession session;
-      if (portForwards.isEmpty) {
-        // 默认路径：SSH 加解密整体跑在后台 isolate 上。
-        session = await IsolateSshSession.open(
-          connection: connection,
-          identities: identities,
-          hostKeyStore: hostKeyStore,
-          onHostKey: confirmHostKey,
-          onPassword: askPassword,
-          onProgress: reportProgress,
-          terminalType: settings.terminalType,
-          columns: _columns,
-          rows: _rows,
-          useUtf8: settings.terminalUtf8,
-          agentForwarding: settings.sshAgentForwarding,
-        );
-      } else {
-        // 端口转发还没搬进 worker，这类连接退回进程内实现。
-        session = await SshConnector.connect(
+      final IsolateSshSession session;
+      session = await IsolateSshSession.open(
         connection: connection,
         identities: identities,
         hostKeyStore: hostKeyStore,
@@ -376,27 +359,22 @@ class TerminalSessionController extends ChangeNotifier {
         rows: _rows,
         useUtf8: settings.terminalUtf8,
         agentForwarding: settings.sshAgentForwarding,
+        portForwards: portForwards,
+        disconnectLabel: disconnectLabel,
       );
-      }
       DiagProbe.mark('ssh connect returned');
 
       _session = session;
       _state = TerminalSessionState.connected;
 
-      // 端口转发绑在连接上：会话一建立就启动，断开时由 _teardown 统一回收。
-      // 单条转发起不来（端口被占用、服务器拒绝）不影响会话本身。
+      // 端口转发：真正的监听与拨通道都在 worker isolate 里完成，
+      // 这里只把控制端登记到注册表，供转发列表页的开关使用。
       if (portForwards.isNotEmpty) {
-        final forwardService = PortForwardService(
-          session: session as JuiceSshSession,
-          connection: connection,
-          disconnectLabel: disconnectLabel,
-        );
-        _forwardService = forwardService;
-        // 列表页靠这个注册表知道「这条转发现在通没通」，并驱动它的开关。
+        final control = session.portForwardControl;
+        _forwardService = control;
         if (connection.id != 0) {
-          PortForwardRegistry.instance.register(connection.id, forwardService);
+          PortForwardRegistry.instance.register(connection.id, control);
         }
-        unawaited(forwardService.startAll(portForwards));
       }
 
       // 远端输出按 UTF-8 流式解码：用 StreamTransformer 形式可以正确处理

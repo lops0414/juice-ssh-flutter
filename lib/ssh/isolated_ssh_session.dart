@@ -5,7 +5,9 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 
 import '../data/models.dart';
+import 'forward_notifications.dart';
 import 'password_vault.dart';
+import 'port_forward_service.dart';
 import 'ssh_service.dart';
 
 /// @brief 后台 isolate 里跑 SSH 会话。
@@ -32,6 +34,8 @@ class _Cmd {
   static const String execute = 'execute';
   static const String close = 'close';
   static const String reply = 'reply';
+  static const String forwardToggle = 'forwardToggle';
+  static const String forwardStop = 'forwardStop';
 }
 
 class _Evt {
@@ -47,6 +51,10 @@ class _Evt {
   static const String knownHostRequest = 'knownHostRequest';
   static const String rememberHost = 'rememberHost';
   static const String executeResult = 'executeResult';
+  static const String forwards = 'forwards';
+  static const String forwardNotify = 'forwardNotify';
+  static const String forwardNotifyCancel = 'forwardNotifyCancel';
+  static const String replyToUi = 'reply';
 }
 
 /// @brief worker isolate 的入口函数。
@@ -74,6 +82,12 @@ class _SshWorker {
   bool _connectStarted = false;
   bool _closedSent = false;
 
+  /// @brief 端口转发运行时（在 worker 里真正监听/拨通道）。
+  PortForwardService? _forwards;
+
+  /// @brief 转发 id → 配置，供通知上的「停止」按 id 找回来。
+  final Map<int, PortForward> _forwardById = <int, PortForward>{};
+
   /// @brief 启动：先把端口交回 UI，然后开始收命令。
   void start() {
     _ui.send(<String, Object?>{'t': _Evt.ready, 'port': _inbox.sendPort});
@@ -99,6 +113,10 @@ class _SshWorker {
         );
       case _Cmd.execute:
         await _execute(message['id'] as int, message['command'] as String);
+      case _Cmd.forwardToggle:
+        await _toggleForward(message['id'] as int, message['forward'] as Map);
+      case _Cmd.forwardStop:
+        await _stopForward(message['id'] as int, message['forwardId'] as int);
       case _Cmd.close:
         await _shutdown();
       case _Cmd.reply:
@@ -183,6 +201,26 @@ class _SshWorker {
       );
       unawaited(session.done.whenComplete(_sendClosed));
       _ui.send(<String, Object?>{'t': _Evt.connected});
+
+      // 端口转发：本地监听、远端监听、SOCKS5 都在这个 isolate 上跑。
+      // 同一进程里的监听端口对外部仍然是可见的，所以行为与进程内实现一致。
+      final forwards = (config['portForwards'] as List?) ?? const <Object?>[];
+      if (forwards.isNotEmpty) {
+        final service = PortForwardService(
+          session: session,
+          connection: connection,
+          disconnectLabel: config['disconnectLabel'] as String? ?? 'Disconnect',
+          notifications: _RemoteForwardNotifications(this),
+        );
+        _forwards = service;
+        for (final item in forwards) {
+          final forward = _forwardFrom(item as Map);
+          _forwardById[forward.id] = forward;
+        }
+        service.addListener(_sendForwardState);
+        unawaited(service.startAll(_forwardById.values.toList(growable: false)));
+        _sendForwardState();
+      }
     } catch (error) {
       _fail(error);
     }
@@ -228,11 +266,48 @@ class _SshWorker {
     });
   }
 
+  /// @brief 切换一条转发的开关，并把结果回给 UI。
+  Future<void> _toggleForward(int? id, Map forwardMap) async {
+    final service = _forwards;
+    if (service == null) {
+      _ui.send(<String, Object?>{'t': _Evt.replyToUi, 'id': id, 'value': false});
+      return;
+    }
+    final forward = _forwardFrom(forwardMap);
+    _forwardById[forward.id] = forward;
+    final active = await service.toggle(forward);
+    _sendForwardState();
+    _ui.send(<String, Object?>{'t': _Evt.replyToUi, 'id': id, 'value': active});
+  }
+
+  /// @brief 按 id 停一条转发（通知上的「停止」走这里）。
+  Future<void> _stopForward(int? id, int forwardId) async {
+    final service = _forwards;
+    final forward = _forwardById[forwardId];
+    if (service != null && forward != null) {
+      await service.stop(forward);
+    }
+    _sendForwardState();
+    _ui.send(<String, Object?>{'t': _Evt.replyToUi, 'id': id, 'value': true});
+  }
+
+  /// @brief 把当前活动的转发状态推给 UI。
+  void _sendForwardState() {
+    final service = _forwards;
+    if (service == null) return;
+    _ui.send(<String, Object?>{
+      't': _Evt.forwards,
+      'active': service.active.map((forward) => forward.id).toList(growable: false),
+      'all': _forwardById.values.map(_forwardToMap).toList(growable: false),
+    });
+  }
+
   /// @brief 关闭会话并退出 isolate。
   Future<void> _shutdown() async {
     final subscription = _subscription;
     _subscription = null;
     await subscription?.cancel();
+    await _forwards?.close();
     await _session?.close();
     _sendClosed();
     _inbox.close();
@@ -358,6 +433,67 @@ Identity _identityFrom(Map map) => Identity(
       privateKeyPassword: map['privateKeyPassword'] as String?,
     );
 
+/// @brief worker 侧挂转发通知：把请求转回 UI（原生通知只能在 UI isolate 调）。
+class _RemoteForwardNotifications implements ForwardNotificationSink {
+  _RemoteForwardNotifications(this._worker);
+
+  final _SshWorker _worker;
+
+  @override
+  Future<void> show(
+    PortForward forward, {
+    required String disconnectLabel,
+    required String text,
+    required void Function() onStop,
+  }) async {
+    // onStop 不在这里执行：UI 上点「停止」会发 forwardStop 回来，
+    // 由 worker 的 PortForwardService 真正关掉通道。
+    _worker._ui.send(<String, Object?>{
+      't': _Evt.forwardNotify,
+      'forward': _forwardToMap(forward),
+      'text': text,
+      'disconnectLabel': disconnectLabel,
+    });
+  }
+
+  @override
+  Future<void> cancel(int forwardId) async {
+    _worker._ui.send(<String, Object?>{
+      't': _Evt.forwardNotifyCancel,
+      'id': forwardId,
+    });
+  }
+}
+
+/// @brief [PortForward] → 可发送的 Map。
+Map<String, Object?> _forwardToMap(PortForward forward) => <String, Object?>{
+      'id': forward.id,
+      'name': forward.name,
+      'mode': forward.mode.name,
+      'connectionId': forward.connectionId,
+      'host': forward.host,
+      'localPort': forward.localPort,
+      'remotePort': forward.remotePort,
+      'openInBrowser': forward.openInBrowser,
+      'useAsProxy': forward.useAsProxy,
+    };
+
+/// @brief 可发送的 Map → [PortForward]。
+PortForward _forwardFrom(Map map) => PortForward(
+      id: map['id'] as int? ?? 0,
+      name: map['name'] as String? ?? '',
+      mode: PortForwardMode.values.firstWhere(
+        (value) => value.name == (map['mode'] as String? ?? 'local'),
+        orElse: () => PortForwardMode.local,
+      ),
+      connectionId: map['connectionId'] as int?,
+      host: map['host'] as String?,
+      localPort: map['localPort'] as int?,
+      remotePort: map['remotePort'] as int?,
+      openInBrowser: map['openInBrowser'] as bool? ?? false,
+      useAsProxy: map['useAsProxy'] as bool? ?? false,
+    );
+
 /// @brief UI 侧的会话句柄：接口与 [JuiceSshSession] 一致，但加解密在后台 isolate。
 class IsolateSshSession implements SshSession {
   IsolateSshSession._(
@@ -387,6 +523,8 @@ class IsolateSshSession implements SshSession {
     bool useUtf8 = true,
     bool agentForwarding = false,
     Duration timeout = const Duration(seconds: 30),
+    List<PortForward> portForwards = const <PortForward>[],
+    String disconnectLabel = 'Disconnect',
   }) async {
     final receivePort = ReceivePort();
     final isolate = await Isolate.spawn<SendPort>(
@@ -412,6 +550,9 @@ class IsolateSshSession implements SshSession {
         'useUtf8': useUtf8,
         'agentForwarding': agentForwarding,
         'timeoutSeconds': timeout.inSeconds,
+        'portForwards':
+            portForwards.map(_forwardToMap).toList(growable: false),
+        'disconnectLabel': disconnectLabel,
       },
     );
     return session;
@@ -430,6 +571,29 @@ class IsolateSshSession implements SshSession {
   final Completer<void> _connected = Completer<void>();
   final Completer<SendPort> _ready = Completer<SendPort>();
   final Map<int, Completer<String>> _executions = <int, Completer<String>>{};
+
+  /// @brief 等待 worker 回复的请求（id → completer）。
+  final Map<int, Completer<Object?>> _workerReplies = <int, Completer<Object?>>{};
+
+  int _nextRequestId = 0;
+
+  /// @brief 端口转发控制端。
+  late final _IsolatedPortForwardControl _portForwards =
+      _IsolatedPortForwardControl(this);
+
+  /// @brief 端口转发控制端（供转发列表页的开关使用）。
+  PortForwardControl get portForwardControl => _portForwards;
+
+  /// @brief 给 worker 发一个需要回复的请求。
+  Future<Object?> _requestToWorker(Map<String, Object?> payload) {
+    final toWorker = _toWorker;
+    if (toWorker == null || _closed) return Future<Object?>.value(null);
+    final id = ++_nextRequestId;
+    final completer = Completer<Object?>();
+    _workerReplies[id] = completer;
+    toWorker.send(<String, Object?>{...payload, 'id': id});
+    return completer.future;
+  }
 
   SendPort? _toWorker;
   bool _closed = false;
@@ -520,6 +684,11 @@ class IsolateSshSession implements SshSession {
     if (_closed) return;
     _closed = true;
     _toWorker?.send(<String, Object?>{'t': _Cmd.close});
+    await _portForwards.close();
+    for (final completer in _workerReplies.values) {
+      if (!completer.isCompleted) completer.complete(null);
+    }
+    _workerReplies.clear();
     try {
       await _done.future.timeout(const Duration(seconds: 3));
     } catch (_) {
@@ -561,6 +730,36 @@ class IsolateSshSession implements SshSession {
         if (!_connected.isCompleted) {
           _connected.completeError(const SshDisconnected('连接已断开'));
         }
+
+      case _Evt.replyToUi:
+        final completer = _workerReplies.remove(message['id'] as int);
+        if (completer != null && !completer.isCompleted) {
+          completer.complete(message['value']);
+        }
+
+      case _Evt.forwards:
+        _portForwards.applyState(
+          (message['active'] as List? ?? const <Object?>[])
+              .cast<int>()
+              .toSet(),
+          (message['all'] as List? ?? const <Object?>[])
+              .cast<Map>()
+              .map(_forwardFrom)
+              .toList(growable: false),
+        );
+
+      case _Evt.forwardNotify:
+        final forward = _forwardFrom(message['forward'] as Map);
+        unawaited(ForwardNotifications.show(
+          forward,
+          disconnectLabel:
+              message['disconnectLabel'] as String? ?? 'Disconnect',
+          text: message['text'] as String? ?? '',
+          onStop: () => unawaited(_portForwards.stop(forward)),
+        ));
+
+      case _Evt.forwardNotifyCancel:
+        unawaited(ForwardNotifications.cancel(message['id'] as int? ?? 0));
 
       case _Evt.failed:
         final failure = SshFailure(
@@ -664,5 +863,91 @@ class IsolateSshSession implements SshSession {
   void _reply(int? id, Object? value) {
     if (id == null) return;
     _toWorker?.send(<String, Object?>{'t': _Cmd.reply, 'id': id, 'value': value});
+  }
+}
+
+/// @brief 后台 isolate 会话的端口转发控制端。
+///
+/// 只是"遥控器"：真正的 `ServerSocket` 监听、`forwardLocal` 拨通、
+/// SOCKS5 都发生在 worker isolate 里（同一个进程，本地端口对外仍然可见）。
+/// 状态由 worker 主动推来，这里只做镜像，好让转发列表页的开关实时变化。
+class _IsolatedPortForwardControl extends PortForwardControl {
+  _IsolatedPortForwardControl(this._session);
+
+  final IsolateSshSession _session;
+
+  /// @brief worker 报告"正在转发"的转发 id。
+  final Set<int> _activeIds = <int>{};
+
+  /// @brief worker 报告的转发配置（可能包含新加的条目）。
+  final Map<int, PortForward> _known = <int, PortForward>{};
+
+  bool _closed = false;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  List<PortForward> get active => List<PortForward>.unmodifiable(
+        _known.values.where((forward) => _activeIds.contains(forward.id)),
+      );
+
+  @override
+  bool isActive(PortForward forward) => _activeIds.contains(forward.id);
+
+  @override
+  Future<bool> start(PortForward forward) async {
+    if (_closed || isActive(forward)) return false;
+    final value = await _session._requestToWorker(<String, Object?>{
+      't': _Cmd.forwardToggle,
+      'forward': _forwardToMap(forward),
+    });
+    return value == true;
+  }
+
+  @override
+  Future<void> stop(PortForward forward) async {
+    if (_closed || !isActive(forward)) return;
+    await _session._requestToWorker(<String, Object?>{
+      't': _Cmd.forwardStop,
+      'forwardId': forward.id,
+    });
+  }
+
+  @override
+  Future<bool> toggle(PortForward forward) async {
+    if (isActive(forward)) {
+      await stop(forward);
+      return false;
+    }
+    return start(forward);
+  }
+
+  @override
+  Future<int> startAll(Iterable<PortForward> forwards) async {
+    var started = 0;
+    for (final forward in forwards) {
+      if (await start(forward)) started++;
+    }
+    return started;
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _activeIds.clear();
+    notifyListeners();
+  }
+
+  /// @brief 应用 worker 推来的状态。
+  void applyState(Set<int> activeIds, List<PortForward> all) {
+    _known
+      ..clear()
+      ..addEntries(all.map((forward) => MapEntry(forward.id, forward)));
+    _activeIds
+      ..clear()
+      ..addAll(activeIds);
+    notifyListeners();
   }
 }

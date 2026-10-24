@@ -21,14 +21,14 @@ class PortForwardRegistry extends ChangeNotifier {
   static final PortForwardRegistry instance = PortForwardRegistry._();
 
   /// @brief 连接 id → 该连接当前的转发服务。
-  final Map<int, PortForwardService> _byConnection = <int, PortForwardService>{};
+  final Map<int, PortForwardControl> _byConnection = <int, PortForwardControl>{};
 
   /// @brief 某个连接当前是否有活动会话。
   bool hasSession(int? connectionId) =>
       connectionId != null && _byConnection.containsKey(connectionId);
 
   /// @brief 某个连接的转发服务；没有活动会话时为 null。
-  PortForwardService? serviceFor(int? connectionId) =>
+  PortForwardControl? serviceFor(int? connectionId) =>
       connectionId == null ? null : _byConnection[connectionId];
 
   /// @brief 这一条转发现在是否正在转发。
@@ -36,7 +36,7 @@ class PortForwardRegistry extends ChangeNotifier {
       serviceFor(forward.connectionId)?.isActive(forward) ?? false;
 
   /// @brief 注册某连接的转发服务，并转发它的变更通知。
-  void register(int connectionId, PortForwardService service) {
+  void register(int connectionId, PortForwardControl service) {
     final previous = _byConnection[connectionId];
     if (identical(previous, service)) return;
     previous?.removeListener(notifyListeners);
@@ -46,7 +46,7 @@ class PortForwardRegistry extends ChangeNotifier {
   }
 
   /// @brief 注销某连接的转发服务。
-  void unregister(int connectionId, PortForwardService service) {
+  void unregister(int connectionId, PortForwardControl service) {
     if (!identical(_byConnection[connectionId], service)) return;
     _byConnection.remove(connectionId);
     service.removeListener(notifyListeners);

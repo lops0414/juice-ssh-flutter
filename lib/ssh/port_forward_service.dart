@@ -8,6 +8,80 @@ import '../data/models.dart';
 import 'forward_notifications.dart';
 import 'ssh_service.dart';
 
+/// @brief 转发通知的接收方。
+///
+/// 原生通知走平台通道，只能在 UI isolate 上调用；后台 isolate 里的转发运行时
+/// 需要挂通知时，通过这个端口把请求转发回 UI（见 `isolated_ssh_session.dart`）。
+abstract class ForwardNotificationSink {
+  /// @brief 挂一条转发的常驻通知。
+  Future<void> show(
+    PortForward forward, {
+    required String disconnectLabel,
+    required String text,
+    required void Function() onStop,
+  });
+
+  /// @brief 撤掉一条转发的通知。
+  Future<void> cancel(int forwardId);
+}
+
+/// @brief 默认实现：直接用原生通知。
+class PlatformForwardNotificationSink implements ForwardNotificationSink {
+  /// @brief 构造一个直连原生通知的接收方。
+  const PlatformForwardNotificationSink();
+
+  @override
+  Future<void> show(
+    PortForward forward, {
+    required String disconnectLabel,
+    required String text,
+    required void Function() onStop,
+  }) =>
+      ForwardNotifications.show(
+        forward,
+        disconnectLabel: disconnectLabel,
+        text: text,
+        onStop: onStop,
+      );
+
+  @override
+  Future<void> cancel(int forwardId) => ForwardNotifications.cancel(forwardId);
+}
+
+/// @brief 端口转发控制器的接口。
+///
+/// 两个实现：
+/// * [PortForwardService] —— 进程内，转发通道与监听都在当前 isolate；
+/// * `IsolatedPortForwardControl` —— 后台 isolate 会话的控制端，把命令变成消息，
+///   由 worker 里的 [PortForwardService] 真正执行。
+///
+/// 界面层（转发列表页的开关）只依赖这个接口。
+abstract class PortForwardControl extends ChangeNotifier {
+  /// @brief 是否已关闭（关闭后不能再起转发）。
+  bool get isClosed;
+
+  /// @brief 当前处于活动状态的转发。
+  List<PortForward> get active;
+
+  /// @brief 这一条是否正在转发。
+  bool isActive(PortForward forward);
+
+  /// @brief 启动一条转发，成功返回 true。
+  Future<bool> start(PortForward forward);
+
+  /// @brief 停掉一条正在转发的项。
+  Future<void> stop(PortForward forward);
+
+  /// @brief 开关：正在转发就停掉，否则启动。
+  Future<bool> toggle(PortForward forward);
+
+  /// @brief 批量启动，返回成功条数。
+  Future<int> startAll(Iterable<PortForward> forwards);
+
+  /// @brief 关闭所有转发。
+  Future<void> close();
+}
+
 /// @brief 一条转发占用的运行时资源。
 class _RunningForward {
   /// @brief 为一条转发创建运行时资源容器。
@@ -66,16 +140,20 @@ class _RunningForward {
 ///
 /// 原版接受 Android 的安全限制，动态转发不会注册成系统级代理，调用方需要
 /// 自己把代理指向 `127.0.0.1:<port>`。
-class PortForwardService extends ChangeNotifier {
+class PortForwardService extends PortForwardControl {
   /// @brief 为一个已建立的会话创建转发运行时。
   PortForwardService({
     required this.session,
     required this.connection,
     this.disconnectLabel = 'Disconnect',
+    this.notifications = const PlatformForwardNotificationSink(),
   });
 
   /// @brief 已经建立的 SSH 会话；转发通道都从它上面拨。
-  final JuiceSshSession session;
+  final SshSession session;
+
+  /// @brief 转发通知的接收方（后台 isolate 里会转发回 UI）。
+  final ForwardNotificationSink notifications;
 
   /// @brief 转发所属的连接，`host` 缺省时用它自己的地址。
   final Connection connection;
@@ -95,17 +173,20 @@ class PortForwardService extends ChangeNotifier {
   /// @brief 服务是否已随会话关闭。
   var _closed = false;
 
+  @override
+  bool get isClosed => _closed;
+
   /// @brief 当前处于活动状态的转发，用于列表页的开关状态。
+  @override
   List<PortForward> get active =>
       List<PortForward>.unmodifiable(_running.values.map((r) => r.forward));
 
-  /// @brief 是否已关闭（关闭后不能再起转发）。
-  bool get isClosed => _closed;
-
   /// @brief 这一条是否正在转发。
+  @override
   bool isActive(PortForward forward) => _running.containsKey(forward.id);
 
   /// @brief 启动一条转发，成功返回 true。
+  @override
   Future<bool> start(PortForward forward) async {
     if (_closed || _running.containsKey(forward.id)) return false;
     final running = _RunningForward(forward);
@@ -131,15 +212,17 @@ class PortForwardService extends ChangeNotifier {
   }
 
   /// @brief 停掉一条正在转发的项。
+  @override
   Future<void> stop(PortForward forward) async {
     final running = _running.remove(forward.id);
     if (running == null) return;
     await running.close();
-    unawaited(ForwardNotifications.cancel(forward.id));
+    unawaited(notifications.cancel(forward.id));
     notifyListeners();
   }
 
   /// @brief 开关：正在转发就停掉，否则启动。返回操作后是否处于转发状态。
+  @override
   Future<bool> toggle(PortForward forward) async {
     if (isActive(forward)) {
       await stop(forward);
@@ -149,6 +232,7 @@ class PortForwardService extends ChangeNotifier {
   }
 
   /// @brief 批量启动，返回成功条数。
+  @override
   Future<int> startAll(Iterable<PortForward> forwards) async {
     var started = 0;
     for (final forward in forwards) {
@@ -158,6 +242,7 @@ class PortForwardService extends ChangeNotifier {
   }
 
   /// @brief 关闭所有转发。会话断开时必须调用。
+  @override
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -166,7 +251,7 @@ class PortForwardService extends ChangeNotifier {
     _running.clear();
     for (final running in all) {
       await running.close();
-      unawaited(ForwardNotifications.cancel(running.forward.id));
+      unawaited(notifications.cancel(running.forward.id));
     }
     notifyListeners();
   }
@@ -177,7 +262,7 @@ class PortForwardService extends ChangeNotifier {
   /// （`gi0.smali`）。通知的 `contentIntent` 由 `openInBrowser` 决定。
   void _publishNotification(PortForward forward) {
     unawaited(
-      ForwardNotifications.show(
+      notifications.show(
         forward,
         disconnectLabel: disconnectLabel,
         text: _describe(forward),
