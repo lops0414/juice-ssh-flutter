@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'models.dart';
+import 'session_args_source.dart';
 
 /// @brief SQLite 存储层，表名与列名沿用原版 JuiceSSH 的 ORMLite 结构。
 ///
@@ -24,7 +25,7 @@ import 'models.dart';
 ///
 /// 其余业务表（`connection` / `identity` / `snippet` …）的列名仍是 `fieldName`
 /// 形态，尚未对齐，详见 `docs/IMPLEMENTATION-NOTES.md` 第 55/56 轮。
-class JuiceDatabase {
+class JuiceDatabase implements SessionArgsSource {
   /// @brief 用已打开的 sqflite 数据库构造（外部请走 `open()`）。
   JuiceDatabase._(this._db);
 
@@ -412,6 +413,7 @@ class JuiceDatabase {
   }
 
   /// @brief 连接名 -> 该连接配置的身份，按尝试顺序。
+    @override
   Future<List<int>> connectionIdentityIds(int connectionId) async {
     final rows = await _db.query(
       'connectionidentity',
@@ -518,6 +520,7 @@ class JuiceDatabase {
   // ------------------------------------------------------------------ 身份 --
 
   /// @brief 全部身份，按昵称不区分大小写升序。
+    @override
   Future<List<Identity>> identities() async {
     final rows = await _db.query('identity', orderBy: 'nickname COLLATE NOCASE ASC');
     return rows.map(Identity.fromMap).toList();
@@ -545,6 +548,7 @@ class JuiceDatabase {
   // ------------------------------------------------------------------ 片段 --
 
   /// @brief 全部片段，按名称不区分大小写升序。
+    @override
   Future<List<Snippet>> snippets() async {
     final rows = await _db.query('snippet', orderBy: 'name COLLATE NOCASE ASC');
     return rows.map(Snippet.fromMap).toList();
@@ -566,6 +570,7 @@ class JuiceDatabase {
   // -------------------------------------------------------------- 端口转发 --
 
   /// @brief 全部端口转发规则，按名称不区分大小写升序。
+    @override
   Future<List<PortForward>> portForwards() async {
     final rows = await _db.query('portforward', orderBy: 'name COLLATE NOCASE ASC');
     return rows.map(PortForward.fromMap).toList();

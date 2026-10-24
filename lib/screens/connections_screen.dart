@@ -5,6 +5,8 @@ import '../app/i18n.dart';
 import '../app/juice_theme.dart';
 import '../data/juice_database.dart';
 import '../data/models.dart';
+import '../debug/diag_probe.dart';
+import '../terminal/session_args.dart';
 import '../terminal/terminal_page.dart';
 import '../widgets/juice_dialogs.dart';
 import '../widgets/pager_list.dart';
@@ -159,39 +161,24 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
 
   // ---------------------------------------------------------- 交互 --
 
-  /// @brief 组装身份、snippet 与端口转发后进入终端页。
+  /// @brief 组装身份、片段与端口转发后进入终端页。
   Future<void> _connect(Connection connection) async {
-    final identities = <Identity>[];
-    for (final id in _identityLinks[connection.id] ?? const <int>[]) {
-      for (final identity in _identities) {
-        if (identity.id == id) identities.add(identity);
-      }
-    }
-    Snippet? snippet;
-    if (connection.snippetId != null) {
-      final all = await _db.snippets();
-      for (final item in all) {
-        if (item.id == connection.snippetId) snippet = item;
-      }
-    }
-    // `portforward.connection` 指向本连接的转发（`-L` / `-R` / `-D`），
-    // 随会话建立一起启动。
-    final forwards = <PortForward>[];
-    if (connection.id != 0) {
-      final all = await _db.portForwards();
-      for (final forward in all) {
-        if (forward.connectionId == connection.id) forwards.add(forward);
-      }
-    }
+    // 与首页「常用」共用同一套装配（`loadSessionArgs`），两个入口行为必须一致。
+    final args = await loadSessionArgs(_db, connection);
     if (!mounted) return;
+
+    DiagProbe.log('管理连接 -> conn id=${connection.id} '
+        '${connection.address}:${connection.port} '
+        'ids=${args.identities.map((i) => '${i.nickname}/${i.username}/'
+            'pass=${i.password != null}/key=${i.hasPrivateKey}').join(' | ')}');
 
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TerminalPage(
           connection: connection,
-          identities: identities,
-          snippet: snippet,
-          portForwards: forwards,
+          identities: args.identities,
+          snippet: args.snippet,
+          portForwards: args.portForwards,
         ),
       ),
     );

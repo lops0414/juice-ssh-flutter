@@ -7,6 +7,8 @@ import '../app/i18n.dart';
 import '../app/juice_theme.dart';
 import '../data/juice_database.dart';
 import '../data/models.dart';
+import '../debug/diag_probe.dart';
+import '../terminal/session_args.dart';
 import '../terminal/terminal_page.dart';
 import '../widgets/juice_alert_dialog.dart';
 import '../widgets/juice_dialogs.dart';
@@ -68,9 +70,6 @@ class _MainScreenState extends State<MainScreen> {
   /// @brief 数据库单例，供首页读取连接、身份与转发。
   final JuiceDatabase _db = JuiceDatabase.instance;
 
-  /// @brief 地址簿里的全部身份，快速连接时按需平铺进会话。
-  List<Identity> _identities = const [];
-
   /// @brief 按使用次数降序排列的「常用连接」，与原版
   /// `FrequentlyUsedListAdapter` 的排序口径一致
   /// （`connectioncounter.count DESC`）。
@@ -93,7 +92,6 @@ class _MainScreenState extends State<MainScreen> {
     try {
       final connections = await _db.connections();
       final counters = await _db.connectionCounters();
-      final identities = await _db.identities();
 
       final byId = {for (final c in connections) c.id: c};
       final frequent = <({Connection connection, int count})>[];
@@ -108,7 +106,6 @@ class _MainScreenState extends State<MainScreen> {
 
       if (!mounted) return;
       setState(() {
-        _identities = identities;
         _frequent = frequent;
         _loading = false;
       });
@@ -148,43 +145,33 @@ class _MainScreenState extends State<MainScreen> {
     if (mounted) await _load();
   }
 
-  /// @brief 组装身份与端口转发后进入终端页。
+  /// @brief 组装身份、片段与端口转发后进入终端页。
   Future<void> _openConnection(
     Connection connection, {
     String? quickConnectUsername,
   }) async {
-    // 原版把 Quick Connect 里 `[username@]hostname[:port]` 的用户名挂在一个
-    // 临时身份上（`Connection.temporaryQuickConnectIdentity`，transient、不入库），
-    // 只用于这一次会话。少了它，认证会以空用户名进行，服务端必然拒绝。
-    // 连接自己关联的身份必须排在前面：`ssh_service` 取用户名用的是"第一个非空"，
-    // 若把地址簿里的全部身份按原顺序平铺下去，别的身份会把用户名抢走（实测：快速
-    // 连接存下的 `juicequick` 被 `lab-key` 身份的 `juice` 顶掉，服务端日志
-    // `user='juice'`）。原版同样先按连接关联的身份尝试。
-    final linkedIds = connection.id == 0
-        ? const <int>[]
-        : await _db.connectionIdentityIds(connection.id);
-    final identities = <Identity>[
-      if (quickConnectUsername != null && quickConnectUsername.isNotEmpty)
-        Identity(
-          nickname: quickConnectUsername,
-          username: quickConnectUsername,
-        ),
-      ..._identities.where((identity) => linkedIds.contains(identity.id)),
-      ..._identities.where((identity) => !linkedIds.contains(identity.id)),
-    ];
-    // `portforward.connection` 指向本连接的转发，随会话一起启动。
-    final forwards = connection.id == 0
-        ? const <PortForward>[]
-        : (await _db.portForwards())
-            .where((forward) => forward.connectionId == connection.id)
-            .toList();
+    // 会话参数统一由 `loadSessionArgs` 装配 —— 首页「常用」与「管理连接」
+    // 必须完全一致。这里过去自己拼过一份，多出"拿与本连接无关的身份兜底"的
+    // 逻辑：没有关联身份时会先拿别的身份去认证，服务端直接判"认证失败"，
+    // 连密码框都轮不到（真机实测：同一个 192.168.3.3，从「常用」必失败、
+    // 从「管理连接」能连）。原版只有一套逻辑，详见 `session_args.dart`。
+    final args = await loadSessionArgs(
+      _db,
+      connection,
+      quickConnectUsername: quickConnectUsername,
+    );
+    DiagProbe.log('首页/常用 -> conn id=${connection.id} '
+        '${connection.address}:${connection.port} '
+        'ids=${args.identities.map((i) => '${i.nickname}/${i.username}/'
+            'pass=${i.password != null}/key=${i.hasPrivateKey}').join(' | ')}');
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TerminalPage(
           connection: connection,
-          identities: identities,
-          portForwards: forwards,
+          identities: args.identities,
+          snippet: args.snippet,
+          portForwards: args.portForwards,
         ),
       ),
     );
@@ -524,15 +511,19 @@ class _HomeCard extends StatelessWidget {
       final height = contentHeight ?? 0;
       // MainActivity 把 itemContent 的 padding 改成 left0 / top16dp / right0 /
       // bottom8dp，并加了 -20dp 的 marginTop，让内嵌列表紧贴卡片标题。
+      //
+      // 这里必须用 `Transform.translate`（绘制与命中测试一起平移），**不能**用
+      // `OverflowBox`：OverflowBox 只影响绘制、不影响命中测试，内容被画到父盒之外
+      // 后，手指按"看到的那一行"点下去会落到别的行上。真机实测就是这个症状 ——
+      // 「常用」里点第一条 192.168.3.3 毫无反应，点第二条 diag 却去连 192.168.3.3。
       body = Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           header,
-          SizedBox(
-            height: height - 20,
-            child: OverflowBox(
-              alignment: Alignment.bottomCenter,
-              maxHeight: height,
+          Transform.translate(
+            offset: const Offset(0, -20),
+            child: SizedBox(
+              height: height - 20,
               child: Padding(
                 padding: const EdgeInsets.only(top: 16, bottom: 8),
                 child: content,

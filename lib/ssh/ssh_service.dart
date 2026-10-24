@@ -6,6 +6,7 @@ import 'package:dartssh2/dartssh2.dart';
 
 import '../data/juice_database.dart';
 import '../data/models.dart';
+import '../debug/diag_probe.dart';
 import 'interactive_deadline.dart';
 import 'password_vault.dart';
 
@@ -540,6 +541,8 @@ class SshConnector {
     }
 
     for (final identity in ordered) {
+      DiagProbe.log('auth try id=${identity.id} user=${identity.username} '
+          'pass=${identity.password != null} key=${identity.hasPrivateKey}');
       try {
         if (identity.hasPrivateKey) {
           final pairs = SSHKeyPair.fromPem(
@@ -577,6 +580,8 @@ class SshConnector {
       } catch (error) {
         if (_isAuthFailure(error)) {
           lastError = error;
+          DiagProbe.log('auth fail id=${identity.id}: '
+              '${error.runtimeType} $error');
           onProgress?.call('身份「${identity.nickname}」认证被拒绝，尝试下一个');
           continue;
         }
