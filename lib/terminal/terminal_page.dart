@@ -1668,11 +1668,9 @@ class _ConnectingView extends StatelessWidget {
                 // 环必须用可见的浅灰：上一版用的 loadingScreenEnd（#090909）
                 // 在黑底上等于没画 —— 用户实测「左边没有旋转圆圈」，而且它占位
                 // 还把主机名挤得不在屏幕中间。
-                const SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CustomPaint(painter: _GapRingPainter()),
-                ),
+                // 缺口环 + 一直旋转：原版的指示器是**动态转的**（形状是缺口环），
+                // 不是静止的画在那里。
+                const _SpinningRing(),
                 const SizedBox(width: 10),
                 Text(
                   host,
@@ -1970,4 +1968,46 @@ class _GapRingPainter extends CustomPainter {
   /// @brief 静态画面，无需重绘。
   @override
   bool shouldRepaint(covariant _GapRingPainter oldDelegate) => false;
+}
+/// @brief 连接中左侧的旋转缺口环。
+///
+/// 用 CircularProgressIndicator 截帧只能看到一小段弧（用户看到的"一个点"），
+/// 而原版是一个**带缺口的环一直在转**。所以自己画固定的缺口环，再套一层旋转动画。
+class _SpinningRing extends StatefulWidget {
+  /// @brief 构造。
+  const _SpinningRing();
+
+  /// @brief 创建状态。
+  @override
+  State<_SpinningRing> createState() => _SpinningRingState();
+}
+
+/// @brief 旋转动画状态：每 900ms 转一圈，连接期间不停。
+class _SpinningRingState extends State<_SpinningRing>
+    with SingleTickerProviderStateMixin {
+  /// @brief 旋转控制器（重复播放）。
+  late final AnimationController _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat();
+
+  /// @brief 释放控制器。
+  @override
+  void dispose() {
+    _spin.dispose();
+    super.dispose();
+  }
+
+  /// @brief 15dp 方框内画出缺口环并整体旋转。
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(
+      turns: _spin,
+      child: const SizedBox(
+        width: 15,
+        height: 15,
+        child: CustomPaint(painter: _GapRingPainter()),
+      ),
+    );
+  }
 }
