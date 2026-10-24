@@ -731,8 +731,11 @@ class _TerminalPageState extends State<TerminalPage> {
       case 'keep_screen_on':
         await _keepScreenOn();
       case 'clear':
-        // RIS（完整复位）+ 清屏 + 清回滚缓冲 + 光标归位。
-        _controller.sendText('\u001bc\u001b[2J\u001b[3J\u001b[H');
+        // 本地清屏。**不能发给远端**：原实现把 `ESC c ESC[2J ESC[3J ESC[H` 当输入
+        // 写进 SSH 会话，靠 pty 回显把序列吐回来实现清屏 —— 结果远端 shell 的行
+        // 编辑缓冲里会残留 `ESC[H`（burst 夹具日志里能直接看到"收到 3 字节"），
+        // 用户下一次敲命令就会带着这串垃圾。
+        _controller.clearScreen();
       case 'theme':
         await _pickTheme();
       case 'keyboard_position':

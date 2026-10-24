@@ -673,6 +673,16 @@ class TerminalSessionController extends ChangeNotifier {
     _session = null;
   }
 
+  /// @brief 本地清屏：RIS + 清屏 + 清回滚 + 光标归位。
+  ///
+  /// 只作用于本地终端模型，绝不把控制序列当输入发给远端 —— 否则远端 shell 的
+  /// 行编辑缓冲里会残留 `ESC[H` 之类的垃圾（见 `terminal_page.dart` 的 clear 分支）。
+  void clearScreen() {
+    terminal.write('\u001bc\u001b[2J\u001b[3J\u001b[H');
+    // 本地写入不经过输出泵，得自己通知一次重绘。
+    outputTick.value++;
+  }
+
   /// @brief 释放控制器：先断开会话，再交给父类销毁通知机制。
   @override
   Future<void> dispose() async {

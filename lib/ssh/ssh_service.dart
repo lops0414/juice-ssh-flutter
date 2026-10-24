@@ -6,6 +6,7 @@ import 'package:dartssh2/dartssh2.dart';
 
 import '../data/juice_database.dart';
 import '../data/models.dart';
+import 'interactive_deadline.dart';
 import 'password_vault.dart';
 
 /// @brief 主机密钥的确认结果。
@@ -312,6 +313,11 @@ class SshConnector {
 
       String? passwordUsed = password;
 
+      // 连接超时闸门：只统计"没人等你"的时间。主机密钥确认、密码、两步验证码
+      // 这些对话框的等待期间计时暂停 —— 否则用户多犹豫几秒，就会在服务端已
+      // 认证成功的情况下收到"连接超时"（第 2 轮在模拟器上稳定复现）。
+      final deadline = InteractiveDeadline(timeout)..start();
+
       final client = SSHClient(
         socket,
         username: username,
@@ -352,7 +358,7 @@ class SshConnector {
             changed: known != null,
             previousFingerprint: known?.fingerprint,
           );
-          final verdict = await onHostKey(challenge);
+          final verdict = await deadline.run(() => onHostKey(challenge));
           if (verdict == HostKeyVerdict.rejected) return false;
           // **记住主机密钥是尽力而为的**：它只是本地持久化，绝不能让一次数据库抖动
           // 卡住整个握手。曾经的表现是"弹窗已返回接受，随后却报连接超时"。
@@ -403,8 +409,8 @@ class SshConnector {
               return stored;
             }
           }
-          final answer = await onPassword(
-              '请输入 $username@${connection.address} 的密码', false);
+          final answer = await deadline.run(() => onPassword(
+              '请输入 $username@${connection.address} 的密码', false));
           if (answer != null && answer.isNotEmpty) {
             _passwordCache[cacheKey] = answer;
             await PasswordVault.write(
@@ -422,7 +428,7 @@ class SshConnector {
                     request.prompts.length == 1
                 ? request.instruction
                 : prompt.promptText;
-            final answer = await onPassword(label, prompt.echo);
+            final answer = await deadline.run(() => onPassword(label, prompt.echo));
             if (answer == null) return null;
             answers.add(answer);
           }
@@ -431,7 +437,8 @@ class SshConnector {
       );
 
       onProgress?.call('正在进行主机密钥交换');
-      await client.authenticated.timeout(timeout);
+      // 用"可暂停"的闸门替代裸 `.timeout()`：对话框上的等待不该算作超时。
+      await deadline.guard(client.authenticated);
 
       onProgress?.call('正在打开终端');
       final session = await client.shell(
