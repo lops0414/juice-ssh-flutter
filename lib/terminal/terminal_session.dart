@@ -252,6 +252,31 @@ class TerminalSessionController extends ChangeNotifier {
   TerminalSessionState get state => _state;
   /// @brief 连接进度文案，连接过程中会被不断更新。
   String get progress => _progress;
+
+  /// @brief 连接过程中的握手日志（滚动追加，底部逐行显示）。
+  ///
+  /// 原版连接中那一屏底部的 libssh 文本**不是静态文案**：它是 libssh 的
+  /// SSH_OPTIONS_LOG 实时输出（ssh_connect / kex / hostkeys / auth ... 一行行往下
+  /// 滚）。我们照同一口径把每个阶段记成一行，英文输出。
+  List<String> get connectLog => _connectLog;
+  final List<String> _connectLog = <String>[];
+
+  /// @brief 阶段文案 → 英文日志行（与原版 libssh 行同样的 ssh_connect: 前缀）。
+  static String _logLine(String message) {
+    const map = <String, String>{
+      '正在解析主机名': 'resolving host name',
+      '正在建立 TCP 连接': 'opening TCP connection',
+      '正在进行主机密钥交换': 'kex: exchanging host keys',
+      '正在打开终端': 'channel: requesting pty and shell',
+    };
+    if (message.startsWith('正在连接 ')) {
+      return 'ssh_connect: connecting to ${message.substring(5)}';
+    }
+    final mapped = map[message];
+    if (mapped != null) return 'ssh_connect: $mapped';
+    final ascii = message.codeUnits.every((c) => c < 128);
+    return 'ssh_connect: ${ascii ? message : 'working'}';
+  }
   /// @brief 失败原因，未失败时为 null。
   SshFailure? get failure => _failure;
 
@@ -347,8 +372,17 @@ class TerminalSessionController extends ChangeNotifier {
         return handler(prompt, echo);
       }
 
+      /// 原版连接中底部是 libssh 实时握手日志（一行行往下滚），不是静态文案；
+      /// 这里按同样口径追加：ssh_connect: <阶段>，只留最近 8 行。
+      void appendLog(String line) {
+        if (_connectLog.isNotEmpty && _connectLog.last == line) return;
+        _connectLog.add(line);
+        if (_connectLog.length > 8) _connectLog.removeAt(0);
+      }
+
       void reportProgress(String message) {
         _progress = message;
+        appendLog(_logLine(message));
         notifyListeners();
       }
 

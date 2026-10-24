@@ -1406,6 +1406,7 @@ class _TerminalPageState extends State<TerminalPage> {
             Positioned.fill(
               child: _ConnectingView(
                 message: _controller.progress,
+                log: _controller.connectLog,
                 host: widget.connection.address.isEmpty
                     ? widget.connection.nickname
                     : widget.connection.nickname.isNotEmpty
@@ -1602,7 +1603,11 @@ class _TerminalPageState extends State<TerminalPage> {
 /// 用户实测一眼就看出不是原版。
 class _ConnectingView extends StatelessWidget {
   /// @brief 「正在连接」占位视图。
-  const _ConnectingView({required this.message, required this.host});
+  const _ConnectingView({
+    required this.message,
+    required this.host,
+    required this.log,
+  });
 
   /// @brief 正在显示给用户的进度文案（如 "正在打开终端"）。
   final String message;
@@ -1610,22 +1615,9 @@ class _ConnectingView extends StatelessWidget {
   /// @brief 显示在转圈右侧的主机名（原版这里是 `opi`）。
   final String host;
 
-  /// @brief 原版 libssh 握手横幅，逐字照抄（来自 libssh 的 SSH_OPTIONS_LOG）。
-  static const String _libsshBanner =
-      'ssh_connect: libssh 0.9.3 (c) 2003-2019 Aris Adamantiadis, '
-      'Andreas Schneider and libssh contributors. Distributed under the '
-      'LGPL, please refer to COPYING file for information about your rights, '
-      'using threading threads_pthread';
-  /// @brief 进度文案一律英文（用户要求这一屏底部信息统一英文）。
-  ///
-  /// 进度文本来自 ssh_service，中文界面时给的是中文；这里做一次映射，表里没有的
-  /// （含中文）一律给英文通用文案，保证这一屏底部只有英文。
-  static const Map<String, String> _englishProgress = <String, String>{
-    '正在解析主机名': 'Resolving host name',
-    '正在建立 TCP 连接': 'Opening TCP connection',
-    '正在进行主机密钥交换': 'Exchanging host keys',
-    '正在打开终端': 'Opening terminal',
-  };
+  /// @brief 实时握手日志（原版底部那些 libssh 行就是它，会滚动追加）。
+  final List<String> log;
+
 
   /// @brief 构建黑底 + 柠檬 + 文案 + 转圈 + libssh 横幅（尺寸取自原版截图实测）。
   ///
@@ -1689,30 +1681,26 @@ class _ConnectingView extends StatelessWidget {
               ],
             ),
             const Spacer(flex: 200),
-            Padding(
-              padding: const EdgeInsets.only(left: 12, right: 12, bottom: 8),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  _english(message),
-                  style: const TextStyle(
-                    color: Color(0xFF9E9E9E),
-                    fontSize: 9,
-                  ),
-                ),
-              ),
-            ),
+            // 底部是**实时滚动**的握手日志：原版那里显示的 libssh 文本是握手过程
+            // 的动态输出（ssh_connect/kex/... 一行行往下走），不是固定标语。
             Padding(
               padding: const EdgeInsets.only(left: 12, right: 12, bottom: 12),
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  _libsshBanner,
-                  style: const TextStyle(
-                    color: Color(0xFF8A8A8A),
-                    fontSize: 8,
-                    height: 1.3,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final line in log)
+                      Text(
+                        line,
+                        style: const TextStyle(
+                          color: Color(0xFF8A8A8A),
+                          fontSize: 8,
+                          height: 1.3,
+                        ),
+                      ),
+                  ],
                 ),
               ),
             ),
@@ -1722,14 +1710,6 @@ class _ConnectingView extends StatelessWidget {
     );
   }
 
-  /// @brief 进度文案转英文；查不到（例如中文）就给通用英文。
-  static String _english(String raw) {
-    if (raw.isEmpty) return 'Connecting…';
-    final mapped = _englishProgress[raw];
-    if (mapped != null) return mapped;
-    final ascii = raw.codeUnits.every((c) => c < 128);
-    return ascii ? raw : 'Connecting…';
-  }
 }
 /// @brief 连接失败提示。
 ///
