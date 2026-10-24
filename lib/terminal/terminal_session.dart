@@ -12,6 +12,7 @@ import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
 import 'terminal_fonts.dart';
+import 'terminal_output_pump.dart';
 import 'terminal_themes.dart';
 
 /// @brief 会话所处的阶段。
@@ -104,10 +105,21 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _interactiveTail =
         window.length > 24 ? window.substring(window.length - 24) : window;
-    terminal.write(data);
-    // 写完再自增：此时 `terminal.isUsingAltBuffer` 已是新值，页面据此重算拖动设备。
-    outputTick.value++;
+    // 不在这里同步渲染：只登记到泵里，由泵按帧合并、每帧最多写一截。
+    // 远端灌大流量时（`tree` 之类）原来的"每块都 write + 每块都通知重建"
+    // 会把主 isolate 拆成上千次小任务，真机上直接表现为卡死（ANR）。
+    _outputPump.add(data);
   }
+
+  /// @brief 输出泵：按帧合并 + 限量排空。
+  ///
+  /// `onWrite` 走 `terminal.write`，`onChanged` 自增 [outputTick] 触发页面重绘 ——
+  /// 两者都变成"每帧最多一次"，渲染工作量因此有了上界。
+  late final TerminalOutputPump _outputPump = TerminalOutputPump(
+    onWrite: terminal.write,
+    // 写完再自增：此时 `terminal.isUsingAltBuffer` 已是新值，页面据此重算拖动设备。
+    onChanged: () => outputTick.value++,
+  );
 
   /// @brief 构造会话控制器；连接所需的数据与交互回调全部由参数注入。
   ///
@@ -395,6 +407,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief 远端输出流正常结束（shell 退出）时的收尾处理。
   void _handleRemoteClosed() {
+    // shell 退出前可能还有一帧积压，先同步写完再置为关闭，避免尾部输出丢失。
+    _outputPump.flushNow();
     if (_state == TerminalSessionState.connected) {
       _state = TerminalSessionState.closed;
       notifyListeners();
@@ -643,6 +657,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief 回收会话资源：停端口转发、取消输出订阅、关闭 SSH 会话。
   Future<void> _teardown() async {
+    // 先把泵里积压的尾巴写完再拆会话：否则断连时最后几帧的输出会丢。
+    _outputPump.flushNow();
     final forwardService = _forwardService;
     _forwardService = null;
     if (forwardService != null) {
