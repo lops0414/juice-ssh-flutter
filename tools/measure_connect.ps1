@@ -15,7 +15,8 @@ param(
     [string]$Adb = 'D:\dev\android-sdk\platform-tools\adb.exe',
     [string]$Python = 'C:\Users\xiaoy\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe',
     [string]$Package = 'com.juicessh.juice_ssh_flutter',
-    [int]$Frames = 10
+    [int]$Frames = 10,
+    [int]$WaitSeconds = 6
 )
 
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -29,7 +30,7 @@ function Invoke-Adb([string]$Command) {
 Invoke-Adb "am force-stop $Package" | Out-Null
 Start-Sleep -Milliseconds 800
 Invoke-Adb "am start -n $Package/.MainActivity" | Out-Null
-Start-Sleep -Seconds 6
+Start-Sleep -Seconds $WaitSeconds
 
 # 2) 确认首页（黄色标题栏），否则中止
 Invoke-Adb 'screencap -p /sdcard/base.png' | Out-Null

@@ -97,6 +97,8 @@ class _MainScreenState extends State<MainScreen> {
       for (final connection in connections) {
         if (connection.address.toLowerCase().endsWith('.local')) {
           unawaited(MdnsResolver.warmUp(connection.address));
+          // 同时用自己的多播查询抢答：拿到应答只要几十毫秒，系统解析要 ~2s。
+          MdnsResolver.prefetch(connection.address);
         }
       }
       final counters = await _db.connectionCounters();
