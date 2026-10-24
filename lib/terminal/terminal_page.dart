@@ -25,6 +25,7 @@ import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
 import 'terminal_pickers.dart';
 import 'session_host.dart';
+import 'terminal_metrics.dart';
 import 'terminal_session.dart';
 
 /// @brief SSH 终端会话页面。
@@ -181,6 +182,12 @@ class _TerminalPageState extends State<TerminalPage> {
 
   /// @brief 终端控件最近一次布局的逻辑尺寸，用于像素 → 单元格换算。
   Size? _terminalLayoutSize;
+
+  /// @brief 实际交给 xterm 的内边距（右侧/底部会吃掉不足一行/一列余量）。
+  EdgeInsets _terminalViewPadding = EdgeInsets.zero;
+
+  /// @brief 单元格像素尺寸（与 xterm 内部算法一致），供点击换算使用。
+  Size _cellSizePx = Size.zero;
 
 
 
@@ -414,15 +421,21 @@ class _TerminalPageState extends State<TerminalPage> {
     final lineCount = buffer.lines.length;
     if (lineCount <= 0) return null;
     final margin = _terminalMargin;
-    final cellWidth = (size.width - margin * 2) / terminal.viewWidth;
-    final cellHeight = (size.height - margin * 2) / terminal.viewHeight;
+    final cell = _cellSizePx;
+    final cellWidth = cell.width > 0
+        ? cell.width
+        : (size.width - margin * 2) / terminal.viewWidth;
+    final cellHeight = cell.height > 0
+        ? cell.height
+        : (size.height - margin * 2) / terminal.viewHeight;
     if (cellWidth <= 0 || cellHeight <= 0) return null;
     final firstVisible =
         lineCount > terminal.viewHeight ? lineCount - terminal.viewHeight : 0;
-    final column = ((local.dx - margin) / cellWidth)
+    final column = ((local.dx - _terminalViewPadding.left) / cellWidth)
         .floor()
         .clamp(0, terminal.viewWidth - 1);
-    final row = (firstVisible + ((local.dy - margin) / cellHeight).floor())
+    final row = (firstVisible +
+            ((local.dy - _terminalViewPadding.top) / cellHeight).floor())
         .clamp(0, lineCount - 1);
     return CellOffset(column, row);
   }
@@ -1389,6 +1402,14 @@ class _TerminalPageState extends State<TerminalPage> {
         ? settings.terminalMarginSelection
         : settings.terminalMargin;
 
+    // 单元格像素尺寸：与 xterm 内部同一份算法。用它把内边距补成"整数行/列"，
+    // 否则视口高度不是行高整数倍，滚到底时首行会被切成半行（真机横屏实测：
+    // 顶部字符显示不全 + 残留脏字）。余量落到右下角，与原版整行滚动一致。
+    final cell = terminalCellSize(
+      _controller.textStyle,
+      MediaQuery.textScalerOf(context),
+    );
+
     return Stack(
       children: [
         Positioned.fill(
@@ -1398,6 +1419,25 @@ class _TerminalPageState extends State<TerminalPage> {
               // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
               // 那时 xterm 才算完新的行列数。
               final size = Size(constraints.maxWidth, constraints.maxHeight);
+              // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
+              // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
+              // 滚到底时首行不会再被切成半行（真机横屏上那截"脏字"就是它）。
+              if (cell.width > 0 && cell.height > 0) {
+                final fit = fitTerminalGrid(
+                  available: size,
+                  cell: cell,
+                  margin: margin.toDouble(),
+                );
+                final extraX = size.width - fit.width;
+                final extraY = size.height - fit.height;
+                _terminalViewPadding = EdgeInsets.fromLTRB(
+                  margin.toDouble(),
+                  margin.toDouble(),
+                  margin + (extraX > 0 ? extraX : 0),
+                  margin + (extraY > 0 ? extraY : 0),
+                );
+                _cellSizePx = cell;
+              }
               if (_terminalLayoutSize != size) {
                 final first = _terminalLayoutSize == null;
                 _terminalLayoutSize = size;
@@ -1483,7 +1523,7 @@ class _TerminalPageState extends State<TerminalPage> {
                     theme: _controller.surfaceTheme,
                     textStyle: _controller.textStyle,
                     focusNode: _terminalFocus,
-                    padding: EdgeInsets.all(margin.toDouble()),
+                    padding: _terminalViewPadding,
                     deleteDetection: true,
                     keyboardType: TextInputType.text,
                     // 原版在备用屏（htop / vim / man 这类交互命令）里**不**把竖向滑动

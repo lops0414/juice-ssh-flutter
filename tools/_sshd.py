@@ -55,6 +55,8 @@ if '--many-lines' in sys.argv:
 # 数据量足够大时 paramiko 的 `sendall` 会被 SSH 通道窗口反向卡住，正好把
 # "客户端有没有在流式消费"这件事测出来。
 _BURST_LINES = 0
+# pty 的列数（`--screen` 铺满屏画面时按它对齐，由 pty 请求填进来）。
+_PTY_COLS = 80
 if '--burst' in sys.argv:
     _BURST_LINES = int(sys.argv[sys.argv.index('--burst') + 1])
 BURST_PAYLOAD = b''
@@ -197,7 +199,19 @@ class _Server(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
     def check_channel_pty_request(self, *args, **kwargs) -> bool:
-        print('%s pty 请求 %r' % (self.tag, args[:2]), flush=True)
+        global _PTY_COLS
+        # paramiko 调用口径：args = (channel, term, width, height, px_width, px_height, modes)
+        print('%s pty 请求 term=%r width=%r height=%r'
+              % (self.tag, args[1] if len(args) > 1 else None,
+                 args[2] if len(args) > 2 else None,
+                 args[3] if len(args) > 3 else None), flush=True)
+        if len(args) > 2:
+            try:
+                cols = int(args[2])
+            except (TypeError, ValueError):
+                cols = 0
+            if cols > 0:
+                _PTY_COLS = cols
         return True
 
     def check_channel_forward_agent_request(self, channel) -> bool:
@@ -329,6 +343,18 @@ def _session_loop(channel, tag: str) -> None:
     """会话通道：先吐固定的 ANSI 样本，再回显。"""
     print('%s 已发样本横幅（%d 字节）' % (tag, len(BANNER)), flush=True)
     channel.sendall(BANNER)
+    if '--screen' in sys.argv:
+        # `--screen`：铺 200 行"每行都写满"的假 htop 画面，保持会话不关。
+        # 用来验证横屏/竖屏下**首行是否被切成半行**（顶部缺字 + 残留脏字）：
+        # 每行都用 `#` 填到最右，任何半行都会在顶边露出一截被截断的字形。
+        width = _PTY_COLS if _PTY_COLS > 20 else 80
+        frame = ['\x1b[2J\x1b[H']
+        for i in range(200):
+            text = 'row-%03d ' % i + '#' * 8 + ' filler-' + '-' * 20
+            frame.append(text[:width].ljust(width) + '\r\n')
+        frame.append('\x1b[201;1H' + '--BOTTOM--'.ljust(width))
+        channel.sendall(''.join(frame).encode('utf-8'))
+        print('%s 已铺 200 行满屏画面（宽 %d 列）' % (tag, width), flush=True)
     if BURST_PAYLOAD:
         for i in range(0, len(BURST_PAYLOAD), 32768):
             channel.sendall(BURST_PAYLOAD[i:i + 32768])

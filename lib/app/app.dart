@@ -86,7 +86,11 @@ class _JuiceAppState extends State<JuiceApp> with WidgetsBindingObserver {
       DiagProbe.log('auto-connect: 库里没有连接');
       return;
     }
-    final connection = all.first;
+    // 只认诊断用的那条（nickname=diag 或指向 127.0.0.1），绝不抢用户的真实连接。
+    final connection = all.firstWhere(
+      (c) => c.nickname == 'diag' || c.address == '127.0.0.1',
+      orElse: () => all.first,
+    );
     final ids = await widget.database.connectionIdentityIds(connection.id);
     final identities = <Identity>[];
     for (final identity in await widget.database.identities()) {

@@ -190,10 +190,16 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief `terminal:font_size` 到 Flutter 逻辑字号的换算系数。
   ///
-  /// 原版把该设置直接当作 emulator 的像素字号使用，取值范围 1..30、默认 8；
-  /// 直接套用会让默认值小到看不清。这里按 **1.75** 换算（默认 8 → 14 逻辑像素），
-  /// 属于**标定值**，待与真机截图比对后再微调。
-  static const double fontSizeScale = 1.75;
+  /// **1.0 = 原版口径**：设置值就是 dp，原版在
+  /// `EmulatorView.setTextSize(int)` 里做的是
+  /// `mTextSize = (int)(textSize * mDensity)`（反汇编见
+  /// `.research/dex/emulatorview_dump.txt`：`int-to-float` → `iget mDensity`
+  /// → `mul-float`），默认值 8 → 本机 dpr 3.0 下 **24 px** 字形。
+  /// Flutter 的 `fontSize` 单位就是逻辑像素（dp），所以原值直接用即可。
+  ///
+  /// 曾经写成 1.75（8 → 14dp → 42px 字形），实测行距 51px，
+  /// 比原版大一倍多 —— 用户要求"字体大小和原版一致"，故改回 1.0。
+  static const double fontSizeScale = 1.0;
 
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
   late final Terminal terminal = Terminal(

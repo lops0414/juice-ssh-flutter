@@ -333,12 +333,19 @@ class JuiceAlertDialog extends StatelessWidget {
               ),
             ),
           if (content != null)
-            Padding(
-              padding: contentPadding ??
-                  const EdgeInsets.symmetric(
-                    horizontal: JuiceDialogMetrics.contentPaddingHorizontal,
-                  ),
-              child: content!,
+            // 内容区必须可伸缩：横屏可用高度只有 300 多 dp，标题+正文+按钮
+            // 自然高度会超出，`MainAxisSize.min` 的 Column 直接把**按钮整行**
+            // 挤到屏幕外（真机横屏实测：主机密钥框只剩正文，没有「拒绝/接受」）。
+            // 用 loose 的 Flexible 让内容吃剩余高度、内部自己滚，按钮永远可见。
+            Flexible(
+              fit: FlexFit.loose,
+              child: Padding(
+                padding: contentPadding ??
+                    const EdgeInsets.symmetric(
+                      horizontal: JuiceDialogMetrics.contentPaddingHorizontal,
+                    ),
+                child: content!,
+              ),
             ),
           if (actions.isNotEmpty)
             Padding(
