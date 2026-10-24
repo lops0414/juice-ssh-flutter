@@ -383,11 +383,24 @@ class SshConnector {
         // 让连接中的日志能看出 mDNS 是否生效（否则只能靠体感）。
         onProgress?.call('已解析  → ');
       }
-      final socket = await SSHSocket.connect(
-        mdnsAddress ?? connection.address,
-        connection.port,
-        timeout: timeout,
-      );
+      SSHSocket socket;
+      try {
+        socket = await SSHSocket.connect(
+          mdnsAddress ?? connection.address,
+          connection.port,
+          timeout: timeout,
+        );
+      } catch (_) {
+        // mDNS 给出的地址连不上（缓存过期 / 应答里混了别的记录 / 该地址不可达）：
+        // 回退按主机名交给系统解析，绝不让"加速"把原本能连的机器连不上。
+        if (mdnsAddress == null) rethrow;
+        onProgress?.call('已解析  →  不可达，回退系统解析');
+        socket = await SSHSocket.connect(
+          connection.address,
+          connection.port,
+          timeout: timeout,
+        );
+      }
 
       String? passwordUsed = password;
 

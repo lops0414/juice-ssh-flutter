@@ -53,7 +53,11 @@ class MdnsResolver {
     final pending = _inflight[key];
     if (pending != null) return pending;
 
-    final future = _query(key).whenComplete(() => _inflight.remove(key));
+    // 硬超时兜底：_query 内部虽然也有 Timer，但 socket/定时器在任何平台上都可能
+    // 出现"该完成的没完成"，一旦挂住就会把整个拨号卡在"正在连接"。
+    final future = _query(key)
+        .timeout(const Duration(milliseconds: 250), onTimeout: () => null)
+        .whenComplete(() => _inflight.remove(key));
     _inflight[key] = future;
     return future;
   }
@@ -131,11 +135,16 @@ class MdnsResolver {
     return builder.toBytes();
   }
 
-  /// @brief 解析应答中的第一个 A 记录。
+  /// @brief 解析应答里**名字匹配**的那个 A 记录。
+  ///
+  /// 必须比对名字：一个应答包里可能混着别的记录（服务发现、反查、其它主机），
+  /// 之前"取第一个 A 记录"会把我们连到错误地址 —— 真机表现就是 `.local` 永远
+  /// 停在"正在连接"（SYN 发给了不存在的地址）。
   static _ARecord? _parseResponse(Uint8List data, String host) {
     if (data.length < 12) return null;
     final answerCount = (data[6] << 8) | data[7];
     final questionCount = (data[4] << 8) | data[5];
+    final wanted = host.toLowerCase();
     var offset = 12;
     for (var i = 0; i < questionCount; i++) {
       offset = _skipName(data, offset);
@@ -143,8 +152,10 @@ class MdnsResolver {
       offset += 4; // type + class
     }
     for (var i = 0; i < answerCount; i++) {
-      offset = _skipName(data, offset);
-      if (offset < 0 || offset + 10 > data.length) return null;
+      final nameResult = _readName(data, offset);
+      if (nameResult == null) return null;
+      offset = nameResult.next;
+      if (offset + 10 > data.length) return null;
       final type = (data[offset] << 8) | data[offset + 1];
       final ttl =
           (data[offset + 4] << 24) |
@@ -154,17 +165,57 @@ class MdnsResolver {
       final length = (data[offset + 8] << 8) | data[offset + 9];
       offset += 10;
       if (offset + length > data.length) return null;
-      if (type == 1 && length == 4) {
+      if (type == 1 &&
+          length == 4 &&
+          nameResult.name.toLowerCase() == wanted) {
         final address =
             '${data[offset]}.${data[offset + 1]}.'
             '${data[offset + 2]}.${data[offset + 3]}';
-        return _ARecord(address: address, ttl: ttl);
+        if (_isUsableIPv4(address)) {
+          return _ARecord(address: address, ttl: ttl);
+        }
       }
       offset += length;
     }
     return null;
   }
 
+  /// @brief 过滤掉明显不能连的地址（0.0.0.0 / 回环 / 链路本地 / 组播）。
+  static bool _isUsableIPv4(String address) {
+    final parts = address.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]) ?? -1;
+    final b = int.tryParse(parts[1]) ?? -1;
+    if (a <= 0 || a >= 224) return false;
+    if (a == 127 || a == 169 && b == 254) return false;
+    return true;
+  }
+
+  /// @brief 读一个 DNS 名字（支持压缩指针），返回名字和后续下标。
+  static _NameResult? _readName(Uint8List data, int offset) {
+    final labels = <String>[];
+    var cursor = offset;
+    var next = -1;
+    var guard = 0;
+    while (cursor < data.length) {
+      if (++guard > 64) return null; // 防止畸形包死循环
+      final length = data[cursor];
+      if (length == 0) {
+        if (next < 0) next = cursor + 1;
+        return _NameResult(name: labels.join('.'), next: next);
+      }
+      if ((length & 0xC0) == 0xC0) {
+        if (cursor + 1 >= data.length) return null;
+        if (next < 0) next = cursor + 2;
+        cursor = ((length & 0x3F) << 8) | data[cursor + 1];
+        continue;
+      }
+      if (cursor + 1 + length > data.length) return null;
+      labels.add(String.fromCharCodes(data, cursor + 1, cursor + 1 + length));
+      cursor += 1 + length;
+    }
+    return null;
+  }
   /// @brief 跳过 DNS 名字（支持压缩指针），返回名字之后的下标。
   static int _skipName(Uint8List data, int offset) {
     while (offset < data.length) {
@@ -199,4 +250,16 @@ class _ARecord {
 
   /// @brief 记录 TTL（秒）。
   final int ttl;
+}
+
+/// @brief _readName 的结果。
+class _NameResult {
+  /// @brief 构造。
+  const _NameResult({required this.name, required this.next});
+
+  /// @brief 点分名字。
+  final String name;
+
+  /// @brief 名字之后的下标。
+  final int next;
 }
