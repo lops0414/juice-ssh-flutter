@@ -62,3 +62,48 @@ class PasswordVault {
     } catch (_) {}
   }
 }
+
+/// @brief 加密存储的抽象端口。
+///
+/// 为什么需要这一层：`flutter_secure_storage` 走平台通道，**只能在 UI isolate
+/// 里调用**。SSH 会话搬到后台 isolate 之后（见 `isolated_ssh_session.dart`），
+/// 后台线程必须能读写同一份凭据，否则"记住密码"会在每次连接时失效。
+///
+/// 于是把读写抽成这个接口：UI 侧实现直接转给 [PasswordVault]（真实 Keystore），
+/// 后台 isolate 里的实现把调用转成消息，由 UI 侧代劳。
+abstract class PasswordVaultPort {
+  /// @brief 读出已保存的密码，没有则返回 null。
+  Future<String?> read({required String user, required String host});
+
+  /// @brief 写入密码。
+  Future<void> write({
+    required String user,
+    required String host,
+    required String password,
+  });
+
+  /// @brief 删除密码记录。
+  Future<void> erase({required String user, required String host});
+}
+
+/// @brief [PasswordVaultPort] 的默认实现：直接用真实加密存储。
+class KeystorePasswordVault implements PasswordVaultPort {
+  /// @brief 构造一个直连 Keystore 的端口。
+  const KeystorePasswordVault();
+
+  @override
+  Future<String?> read({required String user, required String host}) =>
+      PasswordVault.read(user: user, host: host);
+
+  @override
+  Future<void> write({
+    required String user,
+    required String host,
+    required String password,
+  }) =>
+      PasswordVault.write(user: user, host: host, password: password);
+
+  @override
+  Future<void> erase({required String user, required String host}) =>
+      PasswordVault.erase(user: user, host: host);
+}

@@ -601,7 +601,12 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 把输入法顶出来（`_toggleSoftKeyboard` 的显示分支；连上终端时也用它）。
   ///
   /// 焦点 attach 存在时序差，所以中间穿插几次延迟与 focus 重试。
-  Future<void> _showSoftKeyboard() async {    _softKeyboardVisible = true;
+  Future<void> _showSoftKeyboard() async {
+    // 诊断构建（`--dart-define=NO_KEYBOARD_FOCUS=true`）：不抢焦点。
+    // 一旦终端页聚焦键盘输入，OPPO 的 `OplusSecurityInputMethod` 会盖上来，
+    // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
+    if (DiagProbe.noKeyboardFocus) return;
+    _softKeyboardVisible = true;
     _terminalFocus.requestFocus();
     // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
     // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。

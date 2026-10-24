@@ -99,11 +99,63 @@ typedef HostKeyConfirm = Future<HostKeyVerdict> Function(HostKeyChallenge challe
 /// 供界面显示 "connecting.xml" 里的提示文案。
 typedef ProgressReport = void Function(String message);
 
+/// @brief 一条已建立 SSH 会话的能力接口。
+///
+/// 两个实现：
+/// * [JuiceSshSession] —— 进程内实现，dartssh2 直接跑在当前 isolate 上；
+/// * `IsolateSshSession` —— 后台 isolate 实现，加解密不在 UI 线程上（见
+///   `isolated_ssh_session.dart`）。
+///
+/// 之所以抽这一层：终端会话只关心"收输出、发输入、尺寸、执行命令、关闭"，
+/// 与"加解密跑在哪个线程"无关。
+abstract class SshSession {
+  /// @brief 远端产生的原始字节流（pty 合并了 stdout 与 stderr）。
+  Stream<Uint8List> get output;
+
+  /// @brief 会话结束（远端 shell 退出或连接断开）。
+  Future<void> get done;
+
+  /// @brief 会话是否已关闭。
+  bool get isClosed;
+
+  /// @brief 把用户输入写回远端。
+  void write(String data);
+
+  /// @brief 写入任意字节。
+  void writeBytes(List<int> bytes);
+
+  /// @brief 通知远端终端尺寸变化。
+  void resize(int columns, int rows, {int pixelWidth = 0, int pixelHeight = 0});
+
+  /// @brief 在会话中执行一条命令并取得输出。
+  Future<String> execute(String command);
+
+  /// @brief 拨通一条到远端 [remoteHost]:[remotePort] 的转发通道（`-L`）。
+  Future<SSHForwardChannel> dialForward(
+    String remoteHost,
+    int remotePort, {
+    String localHost = '127.0.0.1',
+    int localPort = 0,
+  });
+
+  /// @brief 请求远端监听并把连接转回本地（`-R`）。
+  Future<SSHRemoteForward?> requestRemoteForward({String? host, int? port});
+
+  /// @brief 启动本地 SOCKS5 代理（`-D`）。
+  Future<SSHDynamicForward> startSocksProxy({
+    String bindHost = '127.0.0.1',
+    int? bindPort,
+  });
+
+  /// @brief 关闭会话。
+  Future<void> close();
+}
+
 /// @brief 一个已建立的 SSH 会话。
 ///
 /// 把 dartssh2 的 `SSHClient` + `SSHSession` 包在一起，因为原版的会话概念
 /// 同时包含"连接"和"远端 shell"两层：断开连接时两者都要清理。
-class JuiceSshSession {
+class JuiceSshSession implements SshSession {
   /// @brief 私有构造：认证成功、拿到远端 shell 后由连接器创建。
   JuiceSshSession._(this._client, this._session, this._encoder);
 
@@ -118,15 +170,19 @@ class JuiceSshSession {
   bool _closed = false;
 
   /// @brief 会话是否已关闭（本端关闭或连接断开）。
+  @override
   bool get isClosed => _closed || _client.isClosed;
 
   /// @brief 远端产生的原始字节流（pty 合并了 stdout 与 stderr）。
+  @override
   Stream<Uint8List> get output => _session.stdout;
 
   /// @brief 会话结束（远端 shell 退出或连接断开）。
+  @override
   Future<void> get done => _session.done;
 
   /// @brief 把用户输入写回远端。
+  @override
   void write(String data) {
     if (_closed) return;
     final bytes = _encoder.convert(data);
@@ -134,6 +190,7 @@ class JuiceSshSession {
   }
 
   /// @brief 写入任意字节，供额外键行发送控制序列使用。
+  @override
   void writeBytes(List<int> bytes) {
     if (_closed) return;
     _session.write(Uint8List.fromList(bytes));
@@ -142,12 +199,14 @@ class JuiceSshSession {
   /// @brief 通知远端终端尺寸变化。
   ///
   /// 对应原版 `TerminalView.OnResizeListener`。
+  @override
   void resize(int columns, int rows, {int pixelWidth = 0, int pixelHeight = 0}) {
     if (_closed) return;
     _session.resizeTerminal(columns, rows, pixelWidth, pixelHeight);
   }
 
   /// @brief 在会话中执行一条命令并取得输出，用于 Snippet 与公钥安装脚本。
+  @override
   Future<String> execute(String command) async {
     if (_closed) throw const SshDisconnected('会话已关闭');
     final session = await _client.execute(command);
@@ -168,6 +227,7 @@ class JuiceSshSession {
   /// 每来一条连接就调用本方法拨一条通道并把两边对接起来 —— 这也是
   /// dartssh2 自己的 `forwardDynamic` 内部的做法。该逻辑在
   /// `PortForwardService` 里。
+  @override
   Future<SSHForwardChannel> dialForward(
     String remoteHost,
     int remotePort, {
@@ -184,6 +244,7 @@ class JuiceSshSession {
   /// @brief 请求远端监听 [host]:[port] 并把接入的连接转回本地（相当于 `-R`）。
   ///
   /// 返回远端实际分配的端口；失败时返回 null。
+  @override
   Future<SSHRemoteForward?> requestRemoteForward({
     String? host,
     int? port,
@@ -194,6 +255,7 @@ class JuiceSshSession {
   ///
   /// 原版在中文提示里明确说明：受 Android 安全限制，动态转发**不会**
   /// 成为系统级代理，应用需要手动指向 `127.0.0.1:<port>`。
+  @override
   Future<SSHDynamicForward> startSocksProxy({
     String bindHost = '127.0.0.1',
     int? bindPort,
@@ -201,6 +263,7 @@ class JuiceSshSession {
       _client.forwardDynamic(bindHost: bindHost, bindPort: bindPort);
 
   /// @brief 关闭会话：先关远端 shell，再关整条连接。
+  @override
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -266,7 +329,11 @@ class SshConnector {
     bool disableHostKeyVerification = false,
     Duration timeout = const Duration(seconds: 30),
     bool agentForwarding = false,
+    PasswordVaultPort? vaultPort,
   }) async {
+    // 密码的加密存储是可注入的：后台 isolate 里没有平台通道，由 UI isolate
+    // 代劳读写（详见 password_vault.dart 的 PasswordVaultPort）。
+    final vault = vaultPort ?? const KeystorePasswordVault();
     // 候选凭据顺序：先是带私钥的身份（公钥认证），再是带密码的身份。
     // 原版也是先试密钥再试密码。
     final ordered = <Identity>[
@@ -397,12 +464,12 @@ class SshConnector {
           if (_passwordCache.containsKey(vaultKey)) {
             _passwordCache.remove(vaultKey);
             _passwordCache.remove(cacheKey);
-            await PasswordVault.erase(
+            await vault.erase(
                 user: username, host: connection.address);
           } else {
             final cached = _passwordCache[cacheKey];
             if (cached != null) return cached;
-            final stored = await PasswordVault.read(
+            final stored = await vault.read(
                 user: username, host: connection.address);
             if (stored != null) {
               _passwordCache[vaultKey] = stored;
@@ -413,7 +480,7 @@ class SshConnector {
               '请输入 $username@${connection.address} 的密码', false));
           if (answer != null && answer.isNotEmpty) {
             _passwordCache[cacheKey] = answer;
-            await PasswordVault.write(
+            await vault.write(
                 user: username, host: connection.address, password: answer);
           }
           return answer;

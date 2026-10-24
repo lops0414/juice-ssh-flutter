@@ -8,6 +8,7 @@ import 'package:xterm/xterm.dart';
 import '../app/settings_controller.dart';
 import '../data/models.dart';
 import '../debug/diag_probe.dart';
+import '../ssh/isolated_ssh_session.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
@@ -205,7 +206,7 @@ class TerminalSessionController extends ChangeNotifier {
   );
 
   /// @brief 底层 SSH 会话，未连接或已断开时为 null。
-  JuiceSshSession? _session;
+  SshSession? _session;
   /// @brief 远端输出流的订阅，断开时取消。
   StreamSubscription<String>? _outputSubscription;
 
@@ -321,37 +322,62 @@ class TerminalSessionController extends ChangeNotifier {
 
     try {
       DiagProbe.mark('ssh connect begin');
-      final session = await SshConnector.connect(
+      // 页面附着与会话开始连接之间存在竞态：`SessionHost.acquire` 先构造控制器
+      // （`connect()` 随即开始），`terminal_page` 之后才
+      // `_controller.onHostKeyChallenge = …`。首次连接**新主机**时，主机密钥质询
+      // 会早于回调到达；若此时立刻拒绝，"全新安装后第一次连接任何新主机"必然
+      // 失败，界面还只显示误导性的"连接超时"（第 26 轮定位到）。
+      // 所以这里**短暂等待**回调贴上；确实没有页面附着（后台会话）才拒绝。
+      Future<HostKeyVerdict> confirmHostKey(HostKeyChallenge challenge) async {
+        final handler = await _awaitHandler(() => onHostKeyChallenge);
+        if (handler == null) return HostKeyVerdict.rejected;
+        return handler(challenge);
+      }
+
+      // 口令提示同理：早到一步就拿不到页面回调，直接放弃会表现成认证失败。
+      Future<String?> askPassword(String prompt, bool echo) async {
+        final handler = await _awaitHandler(() => onPasswordPrompt);
+        if (handler == null) return null;
+        return handler(prompt, echo);
+      }
+
+      void reportProgress(String message) {
+        _progress = message;
+        notifyListeners();
+      }
+
+      final SshSession session;
+      if (portForwards.isEmpty) {
+        // 默认路径：SSH 加解密整体跑在后台 isolate 上。
+        session = await IsolateSshSession.open(
+          connection: connection,
+          identities: identities,
+          hostKeyStore: hostKeyStore,
+          onHostKey: confirmHostKey,
+          onPassword: askPassword,
+          onProgress: reportProgress,
+          terminalType: settings.terminalType,
+          columns: _columns,
+          rows: _rows,
+          useUtf8: settings.terminalUtf8,
+          agentForwarding: settings.sshAgentForwarding,
+        );
+      } else {
+        // 端口转发还没搬进 worker，这类连接退回进程内实现。
+        session = await SshConnector.connect(
         connection: connection,
         identities: identities,
         hostKeyStore: hostKeyStore,
-        // 页面附着与会话开始连接之间存在竞态：`SessionHost.acquire` 先构造控制器
-        // （`connect()` 随即开始），`terminal_page` 之后才
-        // `_controller.onHostKeyChallenge = …`。首次连接**新主机**时，主机密钥质询
-        // 会早于回调到达；若此时立刻拒绝，"全新安装后第一次连接任何新主机"必然
-        // 失败，界面还只显示误导性的"连接超时"（第 26 轮定位到）。
-        // 所以这里**短暂等待**回调贴上；确实没有页面附着（后台会话）才拒绝。
-        onHostKey: (challenge) async {
-          final handler = await _awaitHandler(() => onHostKeyChallenge);
-          if (handler == null) return HostKeyVerdict.rejected;
-          return handler(challenge);
-        },
-        // 口令提示同理：早到一步就拿不到页面回调，直接放弃会表现成认证失败。
-        onPassword: (prompt, echo) async {
-          final handler = await _awaitHandler(() => onPasswordPrompt);
-          if (handler == null) return null;
-          return handler(prompt, echo);
-        },
-        onProgress: (message) {
-          _progress = message;
-          notifyListeners();
-        },
+        onHostKey: confirmHostKey,
+        onPassword: askPassword,
+        onProgress: reportProgress,
         terminalType: settings.terminalType,
         columns: _columns,
         rows: _rows,
         useUtf8: settings.terminalUtf8,
         agentForwarding: settings.sshAgentForwarding,
       );
+      }
       DiagProbe.mark('ssh connect returned');
 
       _session = session;
@@ -361,7 +387,7 @@ class TerminalSessionController extends ChangeNotifier {
       // 单条转发起不来（端口被占用、服务器拒绝）不影响会话本身。
       if (portForwards.isNotEmpty) {
         final forwardService = PortForwardService(
-          session: session,
+          session: session as JuiceSshSession,
           connection: connection,
           disconnectLabel: disconnectLabel,
         );

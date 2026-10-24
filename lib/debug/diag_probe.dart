@@ -29,6 +29,9 @@ class DiagProbe {
   /// @brief 启动后是否自动推进第一条连接的终端页（真机点击不可靠时用）。
   static const bool autoConnect = bool.fromEnvironment('AUTO_CONNECT');
 
+  /// @brief 诊断构建不抢键盘焦点（OPPO 安全输入法会让截图全黑）。
+  static const bool noKeyboardFocus = bool.fromEnvironment('NO_KEYBOARD_FOCUS');
+
   /// @brief 主线程心跳迟到超过这个值就记一条卡顿。
   static const Duration stallThreshold = Duration(milliseconds: 400);
 
