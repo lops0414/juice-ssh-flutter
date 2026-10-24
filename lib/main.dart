@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'app/app.dart';
 import 'app/app_resources.dart';
 import 'app/i18n.dart';
+import 'app/juice_colors.dart';
 import 'app/settings_controller.dart';
+import 'app/system_ui.dart';
 import 'data/juice_database.dart';
 import 'debug/diag_probe.dart';
 
@@ -19,6 +21,10 @@ import 'debug/diag_probe.dart';
 /// 初始化完成后再切到真正的应用。
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 原版首页顶部是整片 `#F0D235`（状态栏与标题栏同色、连成一片）。Android 主题里
+  // `android:statusBarColor` 取的是更暗的 `colorPrimaryDark(#D5BA31)`，所以这里
+  // 在首帧之前显式覆盖一次，冷启动就是沉浸的。
+  unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.homeStatusBar));
 
   runApp(const JuiceBootstrap());
 }

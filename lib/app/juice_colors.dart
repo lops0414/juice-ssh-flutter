@@ -193,10 +193,13 @@ class JuicePalette {
 
 /// @brief 原版里与主题无关的固定颜色，散落在 `res/values/colors.xml`。
 abstract final class JuiceFixedColors {
-  /// @brief `@color/primary_darker` —— 原版 `colorPrimaryDark`，也就是主界面状态栏底色。
+  /// @brief 主界面顶部（状态栏 + 标题栏）的底色。
   ///
-  /// 真机实测原版主界面状态栏 = `(213,186,49)`；退出终端时用它交还状态栏配色。
-  static const Color primaryDarker = Color(0xFFD5BA31);
+  /// 原版首页截图逐像素量过：`y=0..270` 全是 `(240,210,53)` = `#F0D235`，
+  /// 状态栏与标题栏是**同一种黄、连成一片**（这就是用户要的"沉浸"）。
+  /// 本项目 Android 主题里 `android:statusBarColor` 用的是 `colorPrimaryDark`
+  /// = `#D5BA31`（更暗一档），所以在首页顶部会露出一条明显的深色带 —— 必须显式设回。
+  static const Color homeStatusBar = Color(0xFFF0D235);
 
   /// @brief `@color/titlebar_background`
   static const Color titlebarBackground = Color(0xC1000000);

@@ -370,7 +370,7 @@ class _TerminalPageState extends State<TerminalPage> {
     // 状态栏交还给应用配色。用 `JuiceFixedColors.primaryDarker`（#D5BA31）而不是
     // `Theme.of(context).primaryColor` —— 后者不是原版 `colorPrimaryDark` 的值，
     // 用户实测"回首页没沉浸"就是这个原因（原版主界面状态栏 = (213,186,49)）。
-    unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.primaryDarker));
+    unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.homeStatusBar));
     super.dispose();
   }
 
