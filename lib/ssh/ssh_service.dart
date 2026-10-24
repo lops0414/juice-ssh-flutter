@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import '../net/mdns_resolver.dart';
+
 import '../data/juice_database.dart';
 import '../data/models.dart';
 import '../debug/diag_probe.dart';
@@ -373,8 +375,12 @@ class SshConnector {
 
       onProgress?.call('正在连接 ${connection.address}:${connection.port}');
 
+      // .local 自己解析：Android 系统解析器每次都要走完整 mDNS 查询并等
+      // ~2s 超时才返回、且不缓存（真机实测 opi.local 稳定 2052–2070ms，
+      // 同机器 IP 只要 20–27ms）。解析到 IPv4 就直接连它，拿不到再回退系统解析。
+      final mdnsAddress = await MdnsResolver.resolve(connection.address);
       final socket = await SSHSocket.connect(
-        connection.address,
+        mdnsAddress ?? connection.address,
         connection.port,
         timeout: timeout,
       );

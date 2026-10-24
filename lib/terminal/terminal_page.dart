@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -104,6 +105,13 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 把状态栏切成当前终端配色的 ANSI 0；颜色没变时不重复过通道。
   void _syncStatusBar() {
     if (!mounted) return;
+    // 连接中这一屏原版状态栏是黑的（原版截图实测 #000），终端主题色只在连上后
+    // 使用。之前用 AnnotatedRegion 无效 —— 状态栏是走平台通道设的，必须在这里
+    // 抢在主题色之前写黑。
+    if (_controller.state == TerminalSessionState.connecting) {
+      JuiceSystemUi.setStatusBar(Colors.black, lightIcons: true);
+      return;
+    }
     _appStatusBarColor = Theme.of(context).primaryColor;
     // 状态栏底色取**终端配色自己的背景色**（就是 `TerminalView` 画出来的那块画布色），
     // 于是状态栏与终端连成一片（用户要的"沉浸"）。
@@ -336,6 +344,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 页面销毁：解除交互回调与按键拦截，只脱离而不销毁会话。
   /// @brief 连接建成时提示一次后台放行；已放行或本次已提示过则静默。
   void _maybeHintKeepAlive() {
+    _syncStatusBar();
     if (_controller.state != TerminalSessionState.connected) return;
     if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1662,12 +1671,7 @@ class _ConnectingView extends StatelessWidget {
                 const SizedBox(
                   width: 15,
                   height: 15,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    valueColor: AlwaysStoppedAnimation<Color>(
-                      Color(0xFF9E9E9E),
-                    ),
-                  ),
+                  child: CustomPaint(painter: _GapRingPainter()),
                 ),
                 const SizedBox(width: 10),
                 Text(
@@ -1941,4 +1945,29 @@ class _DisconnectedBanner extends StatelessWidget {
       ),
     );
   }
+}
+
+/// @brief 固定的缺口圆环（原版连接中左侧那个指示器）。
+///
+/// 用动画指示器截帧只能抓到一小段弧（用户实测"左边没有旋转圆圈，只有个点"），
+/// 原版这一屏是稳定的缺口环，所以直接静态画：半径占满 15dp 方框，留 20% 缺口。
+class _GapRingPainter extends CustomPainter {
+  /// @brief 构造。
+  const _GapRingPainter();
+
+  /// @brief 画一个起点在正上方、跨 1.6π 的圆弧。
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round
+      ..color = const Color(0xFF9E9E9E);
+    final rect = Rect.fromLTWH(1, 1, size.width - 2, size.height - 2);
+    canvas.drawArc(rect, -math.pi / 2, math.pi * 1.6, false, paint);
+  }
+
+  /// @brief 静态画面，无需重绘。
+  @override
+  bool shouldRepaint(covariant _GapRingPainter oldDelegate) => false;
 }
