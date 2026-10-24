@@ -7,6 +7,7 @@ import 'package:xterm/xterm.dart';
 
 import '../app/settings_controller.dart';
 import '../data/models.dart';
+import '../debug/diag_probe.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
@@ -116,7 +117,18 @@ class TerminalSessionController extends ChangeNotifier {
   /// `onWrite` 走 `terminal.write`，`onChanged` 自增 [outputTick] 触发页面重绘 ——
   /// 两者都变成"每帧最多一次"，渲染工作量因此有了上界。
   late final TerminalOutputPump _outputPump = TerminalOutputPump(
-    onWrite: terminal.write,
+    // 诊断构建里顺带量一次写入耗时（正常发版 DiagProbe.enabled 恒为 false，
+    // 只多一次常量判断）。
+    onWrite: (text) {
+      if (!DiagProbe.enabled) {
+        terminal.write(text);
+        return;
+      }
+      final watch = Stopwatch()..start();
+      terminal.write(text);
+      watch.stop();
+      DiagProbe.logFlush(text.length, watch.elapsed);
+    },
     // 写完再自增：此时 `terminal.isUsingAltBuffer` 已是新值，页面据此重算拖动设备。
     onChanged: () => outputTick.value++,
   );
@@ -308,6 +320,7 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      DiagProbe.mark('ssh connect begin');
       final session = await SshConnector.connect(
         connection: connection,
         identities: identities,
@@ -339,6 +352,7 @@ class TerminalSessionController extends ChangeNotifier {
         useUtf8: settings.terminalUtf8,
         agentForwarding: settings.sshAgentForwarding,
       );
+      DiagProbe.mark('ssh connect returned');
 
       _session = session;
       _state = TerminalSessionState.connected;

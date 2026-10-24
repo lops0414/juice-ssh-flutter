@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../data/juice_database.dart';
+import '../data/models.dart';
+import '../debug/diag_probe.dart';
 import '../screens/main_screen.dart';
 import '../screens/pin_lock_screen.dart';
+import '../terminal/terminal_page.dart';
 import 'app_resources.dart';
 import 'i18n.dart';
 import 'juice_colors.dart';
@@ -64,6 +67,42 @@ class _JuiceAppState extends State<JuiceApp> with WidgetsBindingObserver {
     // 冷启动：只要设了应用锁就立刻要求解锁（对应原版 SessionedActivity
     // 在 onStart 时发现没有有效会话就弹 PinLock）。
     WidgetsBinding.instance.addPostFrameCallback((_) => _lockIfNeeded());
+    // 诊断构建专用（`--dart-define=AUTO_CONNECT=true`）：启动即进入终端。
+    // 真机上用 adb 盲点 Flutter 界面很不可靠，这条通路让复现完全不用点击。
+    if (DiagProbe.autoConnect) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _autoConnectForDiag());
+    }
+  }
+
+  /// @brief 诊断用：把第一条连接直接推进终端页。
+  Future<void> _autoConnectForDiag() async {
+    final navigator = _navigatorKey.currentState;
+    if (navigator == null) {
+      DiagProbe.log('auto-connect: 导航器还没就绪');
+      return;
+    }
+    final all = await widget.database.connections();
+    if (all.isEmpty) {
+      DiagProbe.log('auto-connect: 库里没有连接');
+      return;
+    }
+    final connection = all.first;
+    final ids = await widget.database.connectionIdentityIds(connection.id);
+    final identities = <Identity>[];
+    for (final identity in await widget.database.identities()) {
+      if (ids.contains(identity.id)) identities.add(identity);
+    }
+    DiagProbe.log('auto-connect -> ${connection.address}:${connection.port} '
+        'identities=${identities.length}');
+    if (!mounted) return;
+    await navigator.push(
+      MaterialPageRoute<void>(
+        builder: (_) => TerminalPage(
+          connection: connection,
+          identities: identities,
+        ),
+      ),
+    );
   }
 
   /// @brief 注销生命周期观察者。

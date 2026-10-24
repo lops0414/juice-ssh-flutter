@@ -7,6 +7,7 @@ import 'app/app_resources.dart';
 import 'app/i18n.dart';
 import 'app/settings_controller.dart';
 import 'data/juice_database.dart';
+import 'debug/diag_probe.dart';
 
 /// @brief 应用入口。
 ///
@@ -56,6 +57,12 @@ class _JuiceBootstrapState extends State<JuiceBootstrap> {
   /// → 载入文案（对应 `strings.xml` 与 `values-zh`）。
   Future<void> _initialize() async {
     final database = await JuiceDatabase.open();
+
+    // 诊断探针：只在 `--dart-define=PERF_PROBE=true` 的构建里生效，
+    // 正常发版这里两行都是空操作（见 lib/debug/diag_probe.dart）。
+    DiagProbe.startWatchdog();
+    DiagProbe.startFrameTimings();
+    await DiagProbe.seedConnection(database);
 
     // 三者互不依赖（只有设置需要数据库），并发加载：总耗时取最慢的一项，
     // 而不是三者之和。

@@ -14,6 +14,7 @@ import '../app/settings_controller.dart';
 import '../app/system_ui.dart';
 import '../data/juice_database.dart';
 import '../data/models.dart';
+import '../debug/diag_probe.dart';
 import '../ssh/ssh_service.dart';
 import '../widgets/juice_alert_dialog.dart';
 import '../widgets/juice_dialogs.dart';
@@ -260,6 +261,7 @@ class _TerminalPageState extends State<TerminalPage> {
         _start();
       });
     }
+    DiagProbe.mark('page initState end');
   }
 
   /// @brief 点教程底部按钮 "OK - I've got it!"。
@@ -274,7 +276,9 @@ class _TerminalPageState extends State<TerminalPage> {
 
   /// @brief 建连，成功后给连接使用次数 +1 并执行传入的片段。
   Future<void> _start() async {
+    DiagProbe.mark('connect begin');
     await _controller.connect();
+    DiagProbe.mark('connect done state=${_controller.state.name}');
     if (!mounted) return;
     if (_controller.state == TerminalSessionState.connected) {
       // 使用次数 +1。
