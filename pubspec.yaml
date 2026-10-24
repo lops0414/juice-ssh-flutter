@@ -68,6 +68,7 @@ flutter:
   assets:
     - assets/i18n/
     - assets/data/
+    - assets/images/
 
   # 终端字体：与原版 JuiceSSH 3.2.2 内置的 8 套 Nerd Font 一致
   fonts:

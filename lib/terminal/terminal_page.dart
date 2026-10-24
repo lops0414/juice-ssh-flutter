@@ -1018,7 +1018,7 @@ class _TerminalPageState extends State<TerminalPage> {
           children: [
             Column(
               children: [
-                if (position == 0 && _popupKeyboardVisible)
+                if (position == 0 && _popupKeyboardVisible && !_connectingNow)
                   // 终端页是 `extendBodyBehindAppBar: true`（body 从 y=0 开始），
                   // 键位条放到终端上方时会被状态栏盖掉上半截 —— 用户报的
                   // "Above Terminal 布局没有显示全"。这里补上**真正的状态栏高度**
@@ -1051,7 +1051,7 @@ class _TerminalPageState extends State<TerminalPage> {
                     child: _buildBody(),
                   ),
                 ),
-                if (position == 1 && _popupKeyboardVisible) _buildKeyRow(),
+                if (position == 1 && _popupKeyboardVisible && !_connectingNow) _buildKeyRow(),
                 // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
                 // 此前它挂在 Column 最前面，跑到了屏幕顶端（用户报的第 1 条）。
                 if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
@@ -1376,6 +1376,12 @@ class _TerminalPageState extends State<TerminalPage> {
     _longPressOrigin = null;
   }
 
+  /// @brief 是否正在建立连接。
+  ///
+  /// 连接中不显示键位条：原版那一屏只有黑底 + 柠檬 + 文案 + libssh 横幅，
+  /// 没有任何键位条（用户实测指出我们旧版把 hacker keyboard 也画出来了）。
+  bool get _connectingNow =>
+      _controller.state == TerminalSessionState.connecting;
   /// @brief 按会话状态切换正文：连接中 / 连接失败 / 已连接或已关闭。
   Widget _buildBody() {
     switch (_controller.state) {
@@ -1390,9 +1396,22 @@ class _TerminalPageState extends State<TerminalPage> {
         // 观感与改动前完全一致。
         return Stack(
           children: [
-            Positioned.fill(child: _buildTerminal()),
+            // 连接期间终端整块隐掉（不是从树里摘掉，否则拿不到真实行列数）。
+            //
+            // 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，前面那条
+            // "先布局再收第一个字节"的约束就白写了。整块透明后，终端下面的
+            // hacker keyboard 也一并看不见 —— 原版连接中只有黑底 + 柠檬 + 文案，
+            // 没有键位条。
+            Positioned.fill(child: Opacity(opacity: 0, child: _buildTerminal())),
             Positioned.fill(
-              child: _ConnectingView(message: _controller.progress),
+              child: _ConnectingView(
+                message: _controller.progress,
+                host: widget.connection.address.isEmpty
+                    ? widget.connection.nickname
+                    : widget.connection.nickname.isNotEmpty
+                        ? widget.connection.nickname
+                        : widget.connection.address,
+              ),
             ),
           ],
         );
@@ -1575,51 +1594,107 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 }
 
-/// @brief 连接中的全屏提示。
+/// @brief 连接中的全屏画面，逐像素对齐原版（`Screenshot_2026-10-24-23-44-58`）。
 ///
-/// 背景是 `@drawable/loading_screen` 的径向渐变：中心 `#ff292929`、
-/// 边缘 `#ff090909`，半径 600。文案用 `connecting`（Connecting…）。
+/// 原版连接中是一整块黑底：中间柠檬 logo、下方「连接中…」、再下面一个细圆环
+/// 转圈 + 主机名，最底部灰字是 libssh 自己的握手横幅。**没有键位条**。
+/// 我们旧版是"径向渐变 + 居中转圈 + 两行文案"，位置、层级、底部横幅都不同，
+/// 用户实测一眼就看出不是原版。
 class _ConnectingView extends StatelessWidget {
-  /// @brief 「正在连接」占位视图（半透明黑底 + `Connecting…` 文案）。
-  const _ConnectingView({required this.message});
+  /// @brief 「正在连接」占位视图。
+  const _ConnectingView({required this.message, required this.host});
 
-  /// @brief 正在显示给用户的进度文案（如 "Connecting…"）。
+  /// @brief 正在显示给用户的进度文案（如 "正在打开终端"）。
   final String message;
 
-  /// @brief 构建径向渐变背景 + 转圈 + 进度文案。
+  /// @brief 显示在转圈右侧的主机名（原版这里是 `opi`）。
+  final String host;
+
+  /// @brief 原版 libssh 握手横幅，逐字照抄（它来自 libssh 的 SSH_OPTIONS_LOG）。
+  static const String _libsshBanner =
+      'ssh_connect: libssh 0.9.3 (c) 2003-2019 Aris Adamantiadis, '
+      'Andreas Schneider and libssh contributors. Distributed under the '
+      'LGPL, please refer to COPYING file for information about your rights, '
+      'using threading threads_pthread';
+
+  /// @brief 构建黑底 + 柠檬 + 文案 + 转圈 + libssh 横幅。
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: const BoxDecoration(
-        gradient: RadialGradient(
-          radius: 2,
-          colors: [
-            JuiceFixedColors.loadingScreenStart,
-            JuiceFixedColors.loadingScreenEnd,
-          ],
-        ),
-      ),
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const CircularProgressIndicator(),
-            const SizedBox(height: 24),
-            Text(
-              context.s('connecting'),
-              style: const TextStyle(color: Colors.white, fontSize: 16),
+    return ColoredBox(
+      color: const Color(0xFF000000),
+      child: Column(
+        children: [
+          // 原版实测（1080×2376）：logo 顶边 890px、文案基线 1310px、
+          // 转圈行 1425px、libssh 横幅 1930px。
+          const Spacer(flex: 890),
+          Image.asset(
+            'assets/images/logo.png',
+            width: 94,
+            filterQuality: FilterQuality.medium,
+          ),
+          const SizedBox(height: 52),
+          Text(
+            context.s('connecting'),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.w400,
             ),
-            const SizedBox(height: 8),
+          ),
+          const SizedBox(height: 22),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    JuiceFixedColors.loadingScreenEnd,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                host,
+                style: const TextStyle(
+                  color: Color(0xFFBDBDBD),
+                  fontSize: 13,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ],
+          ),
+          const Spacer(flex: 430),
+          // 进度文案（"正在打开终端"等）原版没有，但用户需要知道卡在哪一步，
+          // 用和横幅同色的小字放在横幅上方，不干扰整体观感。
+          if (message.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 32),
-              child: Text(
-                message,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
+              padding: const EdgeInsets.only(left: 12, right: 12, bottom: 10),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  message,
+                  style: const TextStyle(
+                    color: Color(0xFF7A7A7A),
+                    fontSize: 10,
+                  ),
+                ),
               ),
             ),
-          ],
-        ),
+          Padding(
+            padding: const EdgeInsets.only(left: 12, right: 12, bottom: 26),
+            child: Text(
+              _libsshBanner,
+              style: const TextStyle(
+                color: Color(0xFF6E6E6E),
+                fontSize: 8.5,
+                height: 1.25,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
