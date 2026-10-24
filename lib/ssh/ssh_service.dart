@@ -378,7 +378,9 @@ class SshConnector {
       // .local 自己解析：Android 系统解析器每次都要走完整 mDNS 查询并等
       // ~2s 超时才返回、且不缓存（真机实测 opi.local 稳定 2052–2070ms，
       // 同机器 IP 只要 20–27ms）。解析到 IPv4 就直接连它，拿不到再回退系统解析。
-      final mdnsAddress = await MdnsResolver.resolve(connection.address);
+      final mdnsAddress = MdnsResolver.enabled
+          ? await MdnsResolver.resolve(connection.address)
+          : null;
       if (mdnsAddress != null) {
         // 让连接中的日志能看出 mDNS 是否生效（否则只能靠体感）。
         onProgress?.call('已解析  → ');

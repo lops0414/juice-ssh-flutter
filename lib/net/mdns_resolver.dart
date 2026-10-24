@@ -19,6 +19,15 @@ class MdnsResolver {
   /// @brief 私有构造：全部是静态方法。
   MdnsResolver._();
 
+  /// @brief 总开关：默认**关闭**。
+  ///
+  /// 真机实测：开启后 opi.local 一直停在"正在连接"（改了记录名校验、加了
+  /// 250ms 硬超时、加了拨号回退之后仍然复现），而手机系统解析 opi.local
+  /// → 192.168.3.3 是好的（ping opi.local 8ms 即通）。在查清原因之前先把这条
+  /// 路径关掉，保证连接行为与改动前完全一致；解析器代码和单元级验证保留，
+  /// 后续单独在真机上做最小复现再打开。
+  static const bool enabled = false;
+
   /// @brief mDNS 多播组地址。
   static const String _multicastGroup = '224.0.0.251';
 
