@@ -110,6 +110,7 @@ void main() {
         onWrite: rec.onWrite,
         onChanged: rec.onChanged,
         maxBytesPerFlush: 4,
+        minBytesPerFlush: 1,
         scheduler: scheduler.schedule,
       );
 
@@ -132,6 +133,7 @@ void main() {
         onWrite: rec.onWrite,
         onChanged: rec.onChanged,
         maxBytesPerFlush: 3, // 偶数长度 2 的字符，3 会落在第二个字符的中间
+        minBytesPerFlush: 1,
         scheduler: scheduler.schedule,
       );
 
@@ -190,6 +192,63 @@ void main() {
       pump.add('');
       expect(scheduler.scheduleCount, 0);
       expect(rec.writes, 0);
+    });
+  });
+
+  group('TerminalOutputPump 按耗时自适应', () {
+    test('慢设备上切片自动缩小，单帧耗时被压住', () {
+      final scheduler = _ManualScheduler();
+      final rec = _Recorder();
+      var maxFlushMicros = 0;
+      var flushIndex = 0;
+
+      final pump = TerminalOutputPump(
+        onWrite: (chunk) {
+          // 模拟慢设备：1µs / 字符 的写入成本。
+          final spin = Stopwatch()..start();
+          while (spin.elapsedMicroseconds < chunk.length) {}
+          rec.onWrite(chunk);
+          flushIndex++;
+          // 首帧必然超调（此时还没测过耗时），从第二帧起统计。
+          if (flushIndex > 4 && spin.elapsedMicroseconds > maxFlushMicros) {
+            maxFlushMicros = spin.elapsedMicroseconds;
+          }
+        },
+        onChanged: rec.onChanged,
+        maxBytesPerFlush: 64 * 1024,
+        minBytesPerFlush: 1024,
+        targetFlushDuration: const Duration(milliseconds: 2),
+        scheduler: scheduler.schedule,
+      );
+
+      pump.add('x' * (200 * 1024));
+      scheduler.drainAll();
+
+      expect(rec.text.length, 200 * 1024, reason: '自适应不能丢字符');
+      expect(pump.currentSliceLength, lessThan(8 * 1024),
+          reason: '写入很慢时切片应显著缩小');
+      expect(maxFlushMicros, lessThan(30000),
+          reason: '收敛后的单帧耗时应有上界（目标 2ms，留足够余量）');
+      expect(rec.writes, greaterThan(20), reason: '切片变小意味着更多帧，但每帧更轻');
+    });
+
+    test('快设备上切片保持在上限，不会被切碎', () {
+      final scheduler = _ManualScheduler();
+      final rec = _Recorder();
+      final pump = TerminalOutputPump(
+        onWrite: rec.onWrite,
+        onChanged: rec.onChanged,
+        maxBytesPerFlush: 4096,
+        minBytesPerFlush: 256,
+        scheduler: scheduler.schedule,
+      );
+
+      pump.add('y' * (100 * 1024));
+      scheduler.drainAll();
+
+      expect(rec.text.length, 100 * 1024);
+      expect(pump.currentSliceLength, 4096, reason: '写入很快，切片应顶在上限');
+      expect(rec.maxWrite, lessThanOrEqualTo(4096));
     });
   });
 }

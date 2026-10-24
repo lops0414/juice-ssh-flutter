@@ -25,8 +25,13 @@ class TerminalOutputPump {
     required this.onWrite,
     required this.onChanged,
     this.maxBytesPerFlush = 256 * 1024,
+    this.minBytesPerFlush = 4 * 1024,
+    this.targetFlushDuration = const Duration(milliseconds: 8),
     void Function(void Function() flush)? scheduler,
-  }) : _scheduler = scheduler ?? _scheduleNextFrame;
+  })  : assert(minBytesPerFlush > 0),
+        assert(maxBytesPerFlush >= minBytesPerFlush),
+        _sliceLength = maxBytesPerFlush,
+        _scheduler = scheduler ?? _scheduleNextFrame;
 
   /// @brief 把一段文本交给终端（每帧最多调用一次）。
   final void Function(String text) onWrite;
@@ -34,12 +39,24 @@ class TerminalOutputPump {
   /// @brief 通知界面刷新（与 [onWrite] 成对，每帧最多一次）。
   final void Function() onChanged;
 
-  /// @brief 单帧最多写多少个 UTF-16 单元，超出部分留到下一帧。
+  /// @brief 单帧最多写多少个 UTF-16 单元（硬上限），超出部分留到下一帧。
   ///
-  /// 256 KiB × 60 fps ≈ 15 MiB/s 的持续消化能力，远高于真实链路的到达速度
-  /// （SSH 窗口只有 ~800 KiB，且要过 TCP）。只有"瞬时爆发"才会触发分帧，
-  /// 而分帧正是我们要的保护：任何一帧的工作量都有上界。
+  /// 真正每次用多少由 [targetFlushDuration] 自适应决定，这里只是天花板。
   final int maxBytesPerFlush;
+
+  /// @brief 单帧最小切片：再慢的设备也要保证每次至少推进这么多，避免永远排不空。
+  final int minBytesPerFlush;
+
+  /// @brief 单次写入的目标耗时。
+  ///
+  /// 慢设备（或超长行、大回滚缓冲）上 `terminal.write` 会变贵，固定字节数会让
+  /// 每帧耗时爆掉；这里改成按**实测耗时**调节下一次的切片大小 —— 一帧最多花
+  /// 约 [targetFlushDuration]，剩下的下一帧再排（背压，不丢数据）。
+  final Duration targetFlushDuration;
+
+  /// @brief 当前自适应切片长度（UTF-16 单元）。
+  int get currentSliceLength => _sliceLength;
+  int _sliceLength;
 
   /// @brief 排空调度器。
   final void Function(void Function() flush) _scheduler;
@@ -98,31 +115,49 @@ class TerminalOutputPump {
     final text = _pending.toString();
     _pending.clear();
 
-    var cut = text.length <= maxBytesPerFlush ? text.length : maxBytesPerFlush;
+    var cut = text.length <= _sliceLength ? text.length : _sliceLength;
     // 不允许把代理对砍成两半：切点落在高代理之后就把切点往前挪一位。
     if (cut < text.length && cut > 0) {
       final unit = text.codeUnitAt(cut - 1);
       if (unit >= 0xD800 && unit <= 0xDBFF) cut -= 1;
     }
-
     if (cut <= 0) {
-      // 极端情况（单字符就超过上限）：整段写出，绝不卡死不排空。
-      _pending.write(text);
-      _drain();
-      return;
+      // 容量小到切不下一个完整字符（只会出现在极端配置里）：整段写出，
+      // 既不丢字符，也不会自递归卡死。
+      cut = text.length;
     }
 
     final slice = text.substring(0, cut);
     if (cut < text.length) _pending.write(text.substring(cut));
 
     if (slice.length > _maxFlushLength) _maxFlushLength = slice.length;
+    final watch = Stopwatch()..start();
     onWrite(slice);
     onChanged();
+    watch.stop();
     _flushCount++;
+    _adaptSlice(watch.elapsed);
 
     if (_pending.isNotEmpty) {
       _scheduled = true;
       _scheduler(_drain);
+    }
+  }
+
+  /// @brief 根据上一次写入的实际耗时调节下一次的切片大小。
+  ///
+  /// 超预算 → 减半（不低于 [minBytesPerFlush]）；只用掉预算的一半以内 → 放大
+  /// 50%（不超过 [maxBytesPerFlush]）。这样"每帧工作量"会自动贴着设备能力，
+  /// 慢机不会一帧卡几百毫秒，快机也不会被切得过碎。
+  void _adaptSlice(Duration took) {
+    if (took > targetFlushDuration) {
+      final next = _sliceLength ~/ 2;
+      _sliceLength = next < minBytesPerFlush ? minBytesPerFlush : next;
+      return;
+    }
+    if (took * 2 < targetFlushDuration) {
+      final next = (_sliceLength * 3) ~/ 2;
+      _sliceLength = next > maxBytesPerFlush ? maxBytesPerFlush : next;
     }
   }
 
