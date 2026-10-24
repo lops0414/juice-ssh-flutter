@@ -1610,96 +1610,127 @@ class _ConnectingView extends StatelessWidget {
   /// @brief 显示在转圈右侧的主机名（原版这里是 `opi`）。
   final String host;
 
-  /// @brief 原版 libssh 握手横幅，逐字照抄（它来自 libssh 的 SSH_OPTIONS_LOG）。
+  /// @brief 原版 libssh 握手横幅，逐字照抄（来自 libssh 的 SSH_OPTIONS_LOG）。
   static const String _libsshBanner =
       'ssh_connect: libssh 0.9.3 (c) 2003-2019 Aris Adamantiadis, '
       'Andreas Schneider and libssh contributors. Distributed under the '
       'LGPL, please refer to COPYING file for information about your rights, '
       'using threading threads_pthread';
+  /// @brief 进度文案一律英文（用户要求这一屏底部信息统一英文）。
+  ///
+  /// 进度文本来自 ssh_service，中文界面时给的是中文；这里做一次映射，表里没有的
+  /// （含中文）一律给英文通用文案，保证这一屏底部只有英文。
+  static const Map<String, String> _englishProgress = <String, String>{
+    '正在解析主机名': 'Resolving host name',
+    '正在建立 TCP 连接': 'Opening TCP connection',
+    '正在进行主机密钥交换': 'Exchanging host keys',
+    '正在打开终端': 'Opening terminal',
+  };
 
-  /// @brief 构建黑底 + 柠檬 + 文案 + 转圈 + libssh 横幅。
+  /// @brief 构建黑底 + 柠檬 + 文案 + 转圈 + libssh 横幅（尺寸取自原版截图实测）。
+  ///
+  /// 原版实测（1080×2376，dpr3，px/3=dp）：logo y1056..1347 宽299 高292；
+  /// 「连接中…」y1582..1654 墨迹高73 ≈ 26sp；转圈行 y1730..1774 高45（环约15dp）；
+  /// libssh 横幅 y2250..2340 共三行、小字约 8sp。纵向比例按 2376 换算成 flex。
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: const Color(0xFF000000),
-      child: Column(
-        children: [
-          // 原版实测（1080×2376）：logo 顶边 890px、文案基线 1310px、
-          // 转圈行 1425px、libssh 横幅 1930px。
-          const Spacer(flex: 890),
-          Image.asset(
-            'assets/images/logo.png',
-            width: 94,
-            filterQuality: FilterQuality.medium,
-          ),
-          const SizedBox(height: 52),
-          Text(
-            context.s('connecting'),
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 16,
-              fontWeight: FontWeight.w400,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      // 原版这一屏状态栏是黑的（终端页才用主题色）。
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.black,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+      ),
+      child: ColoredBox(
+        color: const Color(0xFF000000),
+        child: Column(
+          children: [
+            const Spacer(flex: 444),
+            Image.asset(
+              'assets/images/logo.png',
+              width: 100,
+              filterQuality: FilterQuality.medium,
             ),
-          ),
-          const SizedBox(height: 22),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    JuiceFixedColors.loadingScreenEnd,
+            const Spacer(flex: 99),
+            Text(
+              context.s('connecting'),
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 26,
+                fontWeight: FontWeight.w400,
+              ),
+            ),
+            const Spacer(flex: 32),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                // 环必须用可见的浅灰：上一版用的 loadingScreenEnd（#090909）
+                // 在黑底上等于没画 —— 用户实测「左边没有旋转圆圈」，而且它占位
+                // 还把主机名挤得不在屏幕中间。
+                const SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      Color(0xFF9E9E9E),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Text(
-                host,
-                style: const TextStyle(
-                  color: Color(0xFFBDBDBD),
-                  fontSize: 13,
-                  fontStyle: FontStyle.italic,
+                const SizedBox(width: 10),
+                Text(
+                  host,
+                  style: const TextStyle(
+                    color: Color(0xFFBDBDBD),
+                    fontSize: 14,
+                    fontStyle: FontStyle.italic,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const Spacer(flex: 430),
-          // 进度文案（"正在打开终端"等）原版没有，但用户需要知道卡在哪一步，
-          // 用和横幅同色的小字放在横幅上方，不干扰整体观感。
-          if (message.isNotEmpty)
+              ],
+            ),
+            const Spacer(flex: 200),
             Padding(
-              padding: const EdgeInsets.only(left: 12, right: 12, bottom: 10),
+              padding: const EdgeInsets.only(left: 12, right: 12, bottom: 8),
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  message,
+                  _english(message),
                   style: const TextStyle(
-                    color: Color(0xFF7A7A7A),
-                    fontSize: 10,
+                    color: Color(0xFF9E9E9E),
+                    fontSize: 9,
                   ),
                 ),
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.only(left: 12, right: 12, bottom: 26),
-            child: Text(
-              _libsshBanner,
-              style: const TextStyle(
-                color: Color(0xFF6E6E6E),
-                fontSize: 8.5,
-                height: 1.25,
+            Padding(
+              padding: const EdgeInsets.only(left: 12, right: 12, bottom: 12),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _libsshBanner,
+                  style: const TextStyle(
+                    color: Color(0xFF8A8A8A),
+                    fontSize: 8,
+                    height: 1.3,
+                  ),
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
-}
 
+  /// @brief 进度文案转英文；查不到（例如中文）就给通用英文。
+  static String _english(String raw) {
+    if (raw.isEmpty) return 'Connecting…';
+    final mapped = _englishProgress[raw];
+    if (mapped != null) return mapped;
+    final ascii = raw.codeUnits.every((c) => c < 128);
+    return ascii ? raw : 'Connecting…';
+  }
+}
 /// @brief 连接失败提示。
 ///
 /// 连接失败提示。文案用原版的 `connection_failed` / `unabled_to_connect_to_host`
