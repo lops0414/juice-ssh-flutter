@@ -110,8 +110,11 @@ class MainActivity : FlutterActivity() {
                     window?.decorView?.systemUiVisibility =
                         if (lightIcons) android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0
                 }
+                // 接管状态栏绘制：状态栏保持透明，由 Flutter 内容自己铺到屏幕顶端。
+                // 首页的黄头、终端页的底色、连接页的黑色都会自然延伸进状态栏区域，
+                // 不再靠"给状态栏刷一块同色"来遮掩。
                 @Suppress("DEPRECATION")
-                window?.statusBarColor = color
+                window?.statusBarColor = android.graphics.Color.TRANSPARENT
                 @Suppress("DEPRECATION")
                 android.util.Log.i(
                     "JuiceSshStatusBar",

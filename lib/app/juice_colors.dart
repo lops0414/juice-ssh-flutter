@@ -185,7 +185,7 @@ class JuicePalette {
     textItemTitle: Color(0xFFFFFFFF),
     textNormal: Color(0xFFFFFFFF),
     textSubheading: Color(0xFFBEBEBE),
-    actionBarBackground: Color(0xFFD5BA31),
+    actionBarBackground: Color(0xFFF0D235),
     actionBarTitle: Color(0xFFFFFFFF),
     secondaryText: Color(0xB3FFFFFF),
   );
