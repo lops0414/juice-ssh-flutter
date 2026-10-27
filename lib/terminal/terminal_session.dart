@@ -513,6 +513,16 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 把一段远端输出排进缓冲，下一轮事件循环统一写入。
   void _queueWrite(String text) {
     _pendingOutput.write(text);
+    // 洪峰保护：远端一次刷出几十万字符时，若让解析把事件循环喂满，
+    // 返回键/滑动就要排在后面（原版靠后台线程解析，我们没有那条线程）。
+    // 超过上限时保留**尾部**（用户真正需要看到的是最后几屏），丢掉中间——
+    // 保证交互事件永远能在下一帧被处理。
+    if (_pendingOutput.length > _maxPendingChars) {
+      final all = _pendingOutput.toString();
+      final tail = all.substring(all.length - _keepTailChars);
+      _pendingOutput.clear();
+      _pendingOutput.write(tail);
+    }
     if (_flushScheduled) return;
     _flushScheduled = true;
     Timer.run(_flushPendingOutput);
@@ -526,6 +536,13 @@ class TerminalSessionController extends ChangeNotifier {
   /// 让回去，输入事件永远能在毫秒级被处理 —— 效果等同于"交互线程优先"。
   /// 转义序列被切断是安全的：xterm 的解析器本身就是增量状态机。
   static const int _outputChunkSize = 4096;
+
+  /// @brief 未解析输出超过这个字符数就丢弃中间部分（交互优先）。
+  static const int _maxPendingChars = 512 * 1024;
+
+  /// @brief 洪峰丢弃时保留的尾部字符数。
+  static const int _keepTailChars = 64 * 1024;
+
 
   /// @brief 把缓冲按小块喂进终端，剩下的下一轮继续。
   void _flushPendingOutput() {
