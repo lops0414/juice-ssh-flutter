@@ -127,6 +127,79 @@ void main() {
     expect(find.byType(TerminalScreenView), findsOneWidget);
   });
 
+  // 本次缺陷的回归护栏：上一版角标（Material+InkWell）和"点屏幕抢焦点"的
+  // 外层 GestureDetector 是父子关系，两次点击进同一个手势竞技场；真机上点
+  // 角标只弹出键盘、画面仍停在"已上翻 N 行"。这里把页面实际用的两层
+  // （DemoTapToFocus 在下、DemoBackToBottomChip 在上）摆成同一个 Stack，
+  // 断言：角标必须赢，外层抢焦点的 onTap 一次都不能触发。
+  testWidgets('「回到底部」角标：点击必须生效且不触发外层抢焦点', (tester) async {
+    var focusTaps = 0;
+    var backTaps = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox.expand(
+            child: Stack(
+              children: <Widget>[
+                Positioned.fill(
+                  child: DemoTapToFocus(
+                    onTap: () => focusTaps++,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+                Positioned(
+                  left: 8,
+                  top: 8,
+                  child: DemoBackToBottomChip(
+                    offset: 12,
+                    onTap: () => backTaps++,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('demo-back-to-bottom')),
+    );
+    await tester.pump();
+
+    expect(backTaps, 1, reason: '点角标必须真的回到底部（发 scrollToBottom）');
+    expect(focusTaps, 0, reason: '点角标不能顺带触发外层"抢焦点弹键盘"的 onTap');
+  });
+
+  // 回到底部后角标必须消失：显示与否只看 scrollOffset，避免"点了但角标还在"。
+  testWidgets('「回到底部」角标：只在真的上翻后显示', (tester) async {
+    Future<void> pumpAt(int offset) => tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: DemoBackToBottomChip(offset: offset, onTap: () {}),
+              ),
+            ),
+          ),
+        );
+
+    await pumpAt(0);
+    expect(
+      find.byKey(const ValueKey<String>('demo-back-to-bottom')),
+      findsNothing,
+      reason: '在底部（scrollOffset == 0）时不该出现角标',
+    );
+
+    await pumpAt(12);
+    expect(
+      find.byKey(const ValueKey<String>('demo-back-to-bottom')),
+      findsOneWidget,
+    );
+    expect(find.text('↑ 已上翻 12 行 · 回到底部'), findsOneWidget);
+  });
+
   test('DemoTerminalInput：可打印字符原样转发', () {
     final sent = <String>[];
     final input = DemoTerminalInput(sink: sent.add);

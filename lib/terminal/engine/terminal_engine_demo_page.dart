@@ -665,26 +665,9 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   /// @brief 左上角"已上翻 N 行 · 回到底部"角标；没上翻时不显示。
   ///
   /// 这里同时是"回到实时"的唯一入口：点它 → `scrollToBottom()`，
-  /// 引擎把窗口推回底部并恢复自动跟随。
-  Widget _scrollChip(int offset) {
-    if (offset <= 0) return const SizedBox.shrink();
-    return Material(
-      color: const Color(0xCC000000),
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        key: const ValueKey<String>('demo-back-to-bottom'),
-        borderRadius: BorderRadius.circular(16),
-        onTap: _backToBottom,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Text(
-            '↑ 已上翻 $offset 行 · 回到底部',
-            style: const TextStyle(color: Colors.white, fontSize: 12),
-          ),
-        ),
-      ),
-    );
-  }
+  /// 引擎把窗口推回底部并恢复自动跟随。手势细节见 [DemoBackToBottomChip]。
+  Widget _scrollChip(int offset) =>
+      DemoBackToBottomChip(offset: offset, onTap: _backToBottom);
 
   /// @brief 右上角"已复制"角标：复制成功后出现，点一下消失。
   ///
@@ -732,56 +715,143 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
       ),
       body: _error != null
           ? Center(child: Text('引擎启动失败：$_error'))
-          : GestureDetector(
-              // 键盘被系统收起后，点一下屏幕重新聚焦并弹出（线上终端页也是点击弹出）。
-              onTap: () => unawaited(_showKeyboard()),
-              behavior: HitTestBehavior.opaque,
-              // 隐藏输入接收器**包住整块内容**：它自己持有 TextInputConnection，
-              // 焦点的几何位置就是这一整块可见区域 —— 这样输入法不会因为
-              // "编辑框不可见/尺寸为零"而忽略显示请求。
-              child: DemoTextInput(
-                key: _inputKey,
-                focusNode: _inputFocus,
-                autofocus: true,
-                onInsert: _onInsertText,
-                onDelete: _onDeleteText,
-                onAction: _onInputAction,
-                onKeyEvent: _onKeyEvent,
-                child: Column(
-                  children: <Widget>[
-                    Expanded(
-                      child: Stack(
-                        children: <Widget>[
-                          Positioned.fill(
-                            child: TerminalScreenView(
-                              controller: _controller,
-                              theme: _theme,
-                              padding: const EdgeInsets.all(4),
-                              selection: _selection,
-                              onScrollLines: _scrollBy,
-                              onSelectionChanged: _onSelectionChanged,
-                              onSelectionEnd: () => unawaited(_copySelection()),
+          : SizedBox.expand(
+              child: Stack(
+                children: <Widget>[
+                  // "点一下屏幕抢焦点、弹软键盘"只铺在这一层（与线上终端页一致）。
+                  //
+                  // 关键：角标**不在**这棵子树里。`Stack` 的命中测试从上往下找，
+                  // 只有**最上面**命中的那个子节点进 HitTestResult —— 点中角标
+                  // 时外层这个 GestureDetector 连命中路径都进不去，所以
+                  // `onTap`（抢焦点弹键盘）不会被顺带触发，更不会"赢"走这次点击。
+                  // 这正是上一版"点角标没反应、键盘反而弹出来"的根因：
+                  // 当时角标在 GestureDetector 的子树里，和外层 `onTap` 一起
+                  // 进手势竞技场，靠"内层先入竞技场"的默认仲裁碰运气。
+                  Positioned.fill(
+                    child: DemoTapToFocus(
+                      onTap: () => unawaited(_showKeyboard()),
+                      // 隐藏输入接收器**包住整块内容**：它自己持有 TextInputConnection，
+                      // 焦点的几何位置就是这一整块可见区域 —— 这样输入法不会因为
+                      // "编辑框不可见/尺寸为零"而忽略显示请求。
+                      child: DemoTextInput(
+                        key: _inputKey,
+                        focusNode: _inputFocus,
+                        autofocus: true,
+                        onInsert: _onInsertText,
+                        onDelete: _onDeleteText,
+                        onAction: _onInputAction,
+                        onKeyEvent: _onKeyEvent,
+                        child: Column(
+                          children: <Widget>[
+                            Expanded(
+                              child: TerminalScreenView(
+                                controller: _controller,
+                                theme: _theme,
+                                padding: const EdgeInsets.all(4),
+                                selection: _selection,
+                                onScrollLines: _scrollBy,
+                                onSelectionChanged: _onSelectionChanged,
+                                onSelectionEnd: () =>
+                                    unawaited(_copySelection()),
+                              ),
                             ),
-                          ),
-                          // 回看位置角标 + "回到底部"：只在真的上翻了才出现，
-                          // 依赖 controller 的滚动状态，所以要跟着它重建。
-                          Positioned(
-                            left: 8,
-                            top: 8,
-                            child: AnimatedBuilder(
-                              animation: _controller,
-                              builder: (context, _) =>
-                                  _scrollChip(_controller.scrollOffset),
-                            ),
-                          ),
-                          Positioned(right: 8, top: 8, child: _copiedChip()),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  // 角标层：在抢焦点区域**之上**，独立命中。
+                  // 回看位置角标 + "回到底部"：只在真的上翻了才出现，
+                  // 依赖 controller 的滚动状态，所以要跟着它重建。
+                  Positioned(
+                    left: 8,
+                    top: 8,
+                    child: AnimatedBuilder(
+                      animation: _controller,
+                      builder: (context, _) =>
+                          _scrollChip(_controller.scrollOffset),
+                    ),
+                  ),
+                  Positioned(right: 8, top: 8, child: _copiedChip()),
+                ],
               ),
             ),
+    );
+  }
+}
+
+/// @brief 铺满整屏的"点一下抢焦点、弹软键盘"区域。
+///
+/// 单独抽成 widget 是为了让它和角标层能被**分开测试**：这一层必须铺满屏幕，
+/// 但绝不能把角标的手势吃掉（见 [DemoBackToBottomChip]）。
+class DemoTapToFocus extends StatelessWidget {
+  const DemoTapToFocus({super.key, required this.onTap, required this.child});
+
+  /// 点空白处：重新聚焦隐藏接收器并请求输入法显示。
+  final VoidCallback onTap;
+
+  /// 被这层手势包住的内容（终端画面 + 隐藏输入接收器）。
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      // `opaque`：整块矩形都是命中区（否则空隙会落到下层/无人处理）。
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: child,
+    );
+  }
+}
+
+/// @brief 左上角"已上翻 N 行 · 回到底部"角标。
+///
+/// 点它 = 回到实时跟随（引擎 `scrollToBottom()`）。这个角标是回到底部的
+/// **唯一入口**，所以它的可点性是硬要求，靠两条保证：
+///
+/// 1. **位置**：它在页面 [Stack] 里是独立的兄弟层，不在 [DemoTapToFocus]
+///    的子树内 —— 点中它时外层的 `onTap` 根本不参与命中测试，
+///    所以不会顺带抢焦点弹键盘；
+/// 2. **命中面积**：自身套一层 `GestureDetector(behavior: opaque)`，
+///    整个角标矩形（含圆角外的四个角）都算命中，小角标也不怕点偏。
+///
+/// 之前的实现是"Material + InkWell"直接放在抢焦点区域的子树里：两次点击
+/// 都进了同一个手势竞技场，靠默认仲裁碰运气，真机上表现为"点了没反应"。
+class DemoBackToBottomChip extends StatelessWidget {
+  const DemoBackToBottomChip({
+    super.key,
+    required this.offset,
+    required this.onTap,
+  });
+
+  /// 已上翻的行数；`<= 0`（已在底部）时不显示 —— 回到底部后角标必须消失。
+  final int offset;
+
+  /// 点一下：滚回底部。
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    if (offset <= 0) return const SizedBox.shrink();
+    return GestureDetector(
+      key: const ValueKey<String>('demo-back-to-bottom'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Material(
+        color: const Color(0xCC000000),
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Text(
+              '↑ 已上翻 $offset 行 · 回到底部',
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
