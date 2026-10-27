@@ -518,13 +518,29 @@ class TerminalSessionController extends ChangeNotifier {
     Timer.run(_flushPendingOutput);
   }
 
-  /// @brief 真正把缓冲一次性写进终端。
+  /// @brief 单轮事件循环最多喂给终端多少**字符**（不是字节）。
+  ///
+  /// 定这个数的目的不是吞吐，而是**交互优先级**：xterm 的解析是同步的，
+  /// 一次性 `write` 几十万字符会让 UI 线程连续几帧都回不来，返回键/滑动只能排队
+  /// （用户实测"退出终端要卡一下"）。改成每轮只吃一小块，块与块之间把事件循环
+  /// 让回去，输入事件永远能在毫秒级被处理 —— 效果等同于"交互线程优先"。
+  /// 转义序列被切断是安全的：xterm 的解析器本身就是增量状态机。
+  static const int _outputChunkSize = 4096;
+
+  /// @brief 把缓冲按小块喂进终端，剩下的下一轮继续。
   void _flushPendingOutput() {
     _flushScheduled = false;
-    final buffered = _pendingOutput.toString();
+    if (_pendingOutput.isEmpty) return;
+    final pending = _pendingOutput.toString();
     _pendingOutput.clear();
-    if (buffered.isEmpty) return;
-    terminal.write(buffered);
+    if (pending.length <= _outputChunkSize) {
+      terminal.write(pending);
+      return;
+    }
+    terminal.write(pending.substring(0, _outputChunkSize));
+    _pendingOutput.write(pending.substring(_outputChunkSize));
+    _flushScheduled = true;
+    Timer.run(_flushPendingOutput);
   }
 
   /// @brief 终端要往远端发送数据。
