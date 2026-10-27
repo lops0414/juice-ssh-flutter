@@ -54,6 +54,17 @@ abstract final class JuiceTheme {
 
     final base = ThemeData(
       useMaterial3: false,
+    // 页面切换：原版就是子页面直接从右侧切出，没有缩放/淡入的"刷白"效果。
+    // Flutter 默认的 ZoomPageTransitionsBuilder 会缩放+淡入，观感上就是一层白。
+    pageTransitionsTheme: const PageTransitionsTheme(
+      builders: <TargetPlatform, PageTransitionsBuilder>{
+        TargetPlatform.android: SlideInPageTransitionsBuilder(),
+        TargetPlatform.iOS: SlideInPageTransitionsBuilder(),
+        TargetPlatform.windows: SlideInPageTransitionsBuilder(),
+        TargetPlatform.linux: SlideInPageTransitionsBuilder(),
+        TargetPlatform.macOS: SlideInPageTransitionsBuilder(),
+      },
+    ),
       brightness: brightness,
       colorScheme: colorScheme,
       primaryColor: palette.primaryDarker,
@@ -267,4 +278,35 @@ class JuicePaletteScope extends InheritedWidget {
 extension JuicePaletteContext on BuildContext {
   /// @brief 当前调色板。
   JuicePalette get palette => JuicePaletteScope.of(this);
+}
+
+/// @brief 与原版一致的页面切换：新页面从右侧滑入，旧页面保持不动、不做淡入。
+///
+/// 为什么不用默认的 `ZoomPageTransitionsBuilder`：它会把新页面从小放大并淡入，
+/// 过渡帧里露出底层的浅色，用户看到的就是"切页时刷一下白"。
+class SlideInPageTransitionsBuilder extends PageTransitionsBuilder {
+  /// @brief 构造。
+  const SlideInPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(1, 0),
+        end: Offset.zero,
+      ).animate(curved),
+      child: child,
+    );
+  }
 }
