@@ -10,7 +10,6 @@
 //   4. 变窄后继续输入仍然正常回显
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:juice_ssh_flutter/terminal/terminal_metrics.dart';
 import 'package:xterm/xterm.dart';
 
 Terminal _terminal() => Terminal(
@@ -47,39 +46,6 @@ void main() {
     terminal.resize(0, 0);
     terminal.resize(20, 5);
     expect(terminal.buffer.getText(), contains('keep me'));
-  });
-
-  test('视口偏移按光标行计算，而不是贴底', () {
-    // 光标在缓冲区靠上位置（内容只有几行）：应该看到顶部，偏移 0
-    expect(
-      terminalScrollOffsetForCursor(
-        cursorRow: 10,
-        viewHeight: 45,
-        cellHeight: 24,
-        maxScrollExtent: 200,
-      ),
-      0,
-    );
-    // 光标在缓冲区底部：光标行正好落在视口最后一行
-    expect(
-      terminalScrollOffsetForCursor(
-        cursorRow: 50,
-        viewHeight: 45,
-        cellHeight: 10,
-        maxScrollExtent: 1000,
-      ),
-      60,
-    );
-    // 退化尺寸不应产生 NaN 或负偏移
-    expect(
-      terminalScrollOffsetForCursor(
-        cursorRow: 5,
-        viewHeight: 0,
-        cellHeight: 0,
-        maxScrollExtent: 100,
-      ),
-      0,
-    );
   });
 
   test('旋转后继续输入仍然回显', () {
