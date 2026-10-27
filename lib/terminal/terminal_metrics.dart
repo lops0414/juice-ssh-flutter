@@ -81,3 +81,24 @@ TerminalGridFit fitTerminalGrid({
     height: rows * cell.height + margin * 2,
   );
 }
+
+/// @brief 视口尺寸变化后，把内容摆到"光标行正好落在视口最后一行"的滚动偏移。
+///
+/// 为什么不直接贴底（`maxScrollExtent`）：xterm 的 `Buffer.resize` 在缓冲区高度
+/// 不够时**只补空行**，贴底等于把视口贴在那片空行上。用户实测：竖屏输入 `pwd`
+/// → 横屏内容完整 → 转回竖屏后"之前输入的 pwd 消失了"—— 它没丢，是被顶到视口
+/// 上方去了。
+///
+/// 光标行之后（下方）该留白就留白：真实终端旋转回竖屏后，内容贴着上方、光标
+/// 下方是空白，这才是原版的样子。
+double terminalScrollOffsetForCursor({
+  required int cursorRow,
+  required int viewHeight,
+  required double cellHeight,
+  required double maxScrollExtent,
+}) {
+  if (viewHeight <= 0 || cellHeight <= 0) return 0;
+  final firstVisibleRow = cursorRow + 1 - viewHeight;
+  if (firstVisibleRow <= 0) return 0;
+  return (firstVisibleRow * cellHeight).clamp(0.0, maxScrollExtent);
+}

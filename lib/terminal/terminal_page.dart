@@ -642,14 +642,19 @@ class _TerminalPageState extends State<TerminalPage> with WidgetsBindingObserver
     if (!_terminalStuckToBottom) return;
     final position = _terminalScroll.position;
     final terminal = _controller.terminal;
-    var target = position.maxScrollExtent;
-    // 刚裁掉末尾空行时，`maxScrollExtent` 要等下一次布局才会变小，所以先把目标
-    // 偏移按裁掉的行数下移，画面立刻就对。
-    if (extraShift > 0 && terminal.viewHeight > 0) {
-      final cellHeight = position.viewportDimension / terminal.viewHeight;
-      target = (target - extraShift * cellHeight)
-          .clamp(0.0, position.maxScrollExtent);
-    }
+    // 定位到**光标行**，而不是贴底：旋转回来时 xterm 会在缓冲区末尾补空行，
+    // 贴底就把之前输入的内容顶到视口上方（用户实测"pwd 消失了"）。
+    var target = terminalScrollOffsetForCursor(
+      cursorRow: terminal.buffer.cursorY,
+      viewHeight: terminal.viewHeight,
+      cellHeight: terminal.viewHeight > 0
+          ? position.viewportDimension / terminal.viewHeight
+          : 0,
+      maxScrollExtent: position.maxScrollExtent,
+    );
+    // `extraShift`（刚裁掉的行数）以前用来手工补偿，现在目标偏移直接由光标行算出，
+    // 不再需要补偿；保留参数是为了不动调用点。
+    assert(extraShift >= 0);
     // 无条件 `jumpTo`：值相同也会走 `forcePixels` → 位置通知 → xterm 的
     // `_TerminalView` 重绘。备用屏（vi/vim/htop）内容到达时正好撞在"连接/resize
     // 尚未稳定"的窗口里，第 268 轮实测画面会**整片空白**（同内容多写一段就又画出来
