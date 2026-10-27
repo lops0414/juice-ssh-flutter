@@ -117,6 +117,26 @@ class CellSnapshot {
 这样跨 isolate 传递不产生对象膨胀（一行 = 一个 `Int32List`，按 4 个 int 一 cell 平铺），
 也避免了在引擎侧解析颜色、在 UI 侧又解析一次的重复工作。
 
+## 4.6 派发 subagent 的规矩（血泪版）
+
+这套改造的执行方式：主会话上下文有限，实现交给 subagent，主会话只发指令、核对结果。
+以下每一条都来自实际踩坑：
+
+1. **分段提交**。agent 每完成一个可验证的小段就 `git add` + `git commit`。
+   反例：一个 agent 写了 272 行测试但没提交，被判为"卡住"后回退，工作全丢。
+   判活不能只看 `git log` / 已提交文件大小，**未提交改动要单独看 `git status`**。
+2. **先落盘再研究**。提示词里必须写"第 1 步就把文件写出来（哪怕跑不通），第 2 步再跑"。
+   否则 agent 会长时间读源码、零产出（本项目出现过两次）。
+3. **给骨架**。能直接给的代码骨架（`RepaintBoundary` + `runAsync(toImage)` + `rawRgba`
+   采样）就先写在提示词里，别让它自己摸索 —— 摸索是它们最容易发散的环节。
+4. **限次 + 卡点回报**。给出工具调用上限（如 20–25 次）和"连续 3 次修改无进展就停下并贴
+   报错原文"。没有这条，失败时你拿不到任何可诊断信息。
+5. **禁止越界**。每次都显式列出不许改的文件：
+   `lib/terminal/terminal_page.dart`、`lib/terminal/terminal_session.dart`、`android/`。
+6. **验收命令写死**。`flutter analyze` 干净 + `flutter test` 全绿（给出当前基线项数），
+   串行执行不许并发；真机安装只允许 `adb install -r` 到 `com.juicessh.juice_ssh_flutter`，
+   禁止卸载、禁止装 debug 包。
+
 ## 5. 明确的取舍
 
 这套改造是**重写终端表现层**，不是打补丁。它的价值是"交互永远优先"，代价是
