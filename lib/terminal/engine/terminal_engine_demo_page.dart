@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../app/settings_controller.dart';
+import '../../app/system_ui.dart';
 import '../terminal_themes.dart';
 import 'terminal_engine.dart';
 import 'terminal_screen_view.dart';
@@ -66,6 +67,269 @@ class DemoTerminalInput {
   }
 }
 
+/// @brief 隐藏的文本输入接入口：自己持有 `TextInputConnection` 来顶出软键盘。
+///
+/// **这是线上终端页的做法**，逐条照抄过来的（那一页用的是 xterm 的
+/// `TerminalView(focusNode: ...)`，它内部就是 `CustomTextEdit` 这一套：
+/// `package:xterm/src/ui/custom_text_edit.dart`）：
+///
+/// * 焦点落到 [focusNode] 上时**自己**调 `TextInput.attach(this, config)` 建连，
+///   而不是指望某个隐藏 `TextField` 会替我们建连；
+/// * 建连之后先 `setEditableSizeAndTransform` / `setCaretRect` 把编辑框的几何位置
+///   交给系统，再 `show()` —— 顺序反了、或者缺几何信息，部分输入法（本机是 OPPO
+///   自带的搜狗安全输入法 `com.sohu.inputmethod.sogouoem`）会认为编辑框不可见而
+///   直接忽略"显示"请求；
+/// * 删字符靠"两空格哨兵"识别（Android 的输入法是整段回填文本，只比长度差），
+///   与 xterm 的 `deleteDetection: true` 一致。
+///
+/// 上一版用的是 `SizedBox(1×1) + Opacity(0) + TextField`：设备实测
+/// `dumpsys input_method` 里 `mServedInputConnection=null`、`mImeWindowVis=0`、
+/// `mInputShown=false` —— 那个隐藏 `TextField` **从未真正建立 TextInputConnection**
+/// （1×1 零可见区域的接收器在真机上没拿到输入连接），于是后续所有
+/// `TextInput.show` 都是空转，键盘当然不弹。
+class DemoTextInput extends StatefulWidget {
+  /// @brief 构造。
+  const DemoTextInput({
+    super.key,
+    required this.focusNode,
+    required this.child,
+    required this.onInsert,
+    required this.onDelete,
+    required this.onAction,
+    required this.onKeyEvent,
+    this.autofocus = false,
+    this.inputType = TextInputType.text,
+    this.inputAction = TextInputAction.done,
+  });
+
+  /// @brief 焦点节点（页面外面用 `requestFocus()` 抢焦点）。
+  final FocusNode focusNode;
+
+  /// @brief 包住整块内容的子控件（焦点挂在它上面，按键事件往下冒泡）。
+  final Widget child;
+
+  /// @brief 输入法提交了一段文本（组词结束后的整段增量）。
+  final void Function(String text) onInsert;
+
+  /// @brief 输入法删掉了一个字符（哨兵长度变短）。
+  final void Function() onDelete;
+
+  /// @brief 输入法按了动作键（回车/done）。
+  final void Function(TextInputAction action) onAction;
+
+  /// @brief 硬件键/软键盘按键事件。
+  final KeyEventResult Function(FocusNode node, KeyEvent event) onKeyEvent;
+
+  /// @brief 进页面是否自动抢焦点。
+  final bool autofocus;
+
+  /// @brief 输入类型。
+  final TextInputType inputType;
+
+  /// @brief 动作键语义。
+  final TextInputAction inputAction;
+
+  @override
+  State<DemoTextInput> createState() => DemoTextInputState();
+}
+
+/// @brief [DemoTextInput] 的状态：真正持有 `TextInputConnection` 的那一层。
+class DemoTextInputState extends State<DemoTextInput> with TextInputClient {
+  /// @brief 当前文本输入连接（与系统输入法之间的那根管子）。
+  TextInputConnection? _connection;
+
+  /// @brief 最近一次从输入法收到的编辑值（组词状态判断用）。
+  TextEditingValue _value = _sentinel;
+
+  /// @brief 两空格哨兵：删除时长度变短，据此区分"删"和"写"。
+  static const TextEditingValue _sentinel = TextEditingValue(
+    text: '  ',
+    selection: TextSelection.collapsed(offset: 2),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    widget.focusNode.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didUpdateWidget(DemoTextInput oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focusNode != oldWidget.focusNode) {
+      oldWidget.focusNode.removeListener(_onFocusChanged);
+      widget.focusNode.addListener(_onFocusChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.focusNode.removeListener(_onFocusChanged);
+    _closeConnection();
+    super.dispose();
+  }
+
+  /// @brief 是否已经与输入法建连（`true` 才说明 `show()` 有意义）。
+  bool get hasInputConnection => _connection?.attached ?? false;
+
+  /// @brief 请求软键盘：还没焦点就先抢焦点，有焦点就直接建连 + 显示。
+  void requestKeyboard() {
+    if (widget.focusNode.hasFocus) {
+      _openConnection();
+    } else {
+      widget.focusNode.requestFocus();
+    }
+  }
+
+  /// @brief 直接要求输入法显示（连接已在的话只做 `show()`）。
+  void showKeyboard() {
+    _openConnection();
+  }
+
+  /// @brief 把编辑框的几何位置告诉系统（输入法据此决定要不要弹）。
+  void setEditableRect(Rect rect, Rect caretRect) {
+    final connection = _connection;
+    if (connection == null || !connection.attached) return;
+    connection.setEditableSizeAndTransform(
+      rect.size,
+      Matrix4.translationValues(rect.left, rect.top, 0),
+    );
+    connection.setCaretRect(caretRect);
+  }
+
+  /// @brief 焦点变化：有焦点就建连并显示，没焦点就断开。
+  void _onFocusChanged() {
+    if (widget.focusNode.hasFocus) {
+      _openConnection();
+    } else {
+      _closeConnection();
+    }
+  }
+
+  /// @brief 建连（必要时）并让输入法显示。
+  void _openConnection() {
+    final existing = _connection;
+    if (existing != null && existing.attached) {
+      // 已建连：只要求显示，并补一次几何信息。
+      _pushEditableRect();
+      existing.show();
+      return;
+    }
+    final connection = TextInput.attach(
+      this,
+      TextInputConfiguration(
+        inputType: widget.inputType,
+        inputAction: widget.inputAction,
+        autocorrect: false,
+        enableSuggestions: false,
+        enableIMEPersonalizedLearning: false,
+      ),
+    );
+    _connection = connection;
+    // 顺序与 xterm 的 `CustomTextEdit._openInputConnection` 一致：
+    // 先 show()，再补编辑状态与几何（两条消息都在同一条通道上按序送达）。
+    connection.show();
+    connection.setEditingState(_sentinel);
+    _pushEditableRect();
+  }
+
+  /// @brief 断开与输入法的连接。
+  void _closeConnection() {
+    final connection = _connection;
+    if (connection == null) return;
+    if (connection.attached) connection.close();
+    _connection = null;
+  }
+
+  /// @brief 用当前渲染尺寸补一次"编辑框在窗口里的哪个位置、多大"。
+  ///
+  /// 坐标必须是**窗口坐标**（与 `EditableText` 里 `setEditableSizeAndTransform`
+  /// 的用法一致），所以用 `localToGlobal` 取左上角，而不是 (0,0)。
+  void _pushEditableRect() {
+    final box = context.findRenderObject();
+    var origin = Offset.zero;
+    var size = const Size(1, 1);
+    if (box is RenderBox && box.hasSize && !box.size.isEmpty) {
+      origin = box.localToGlobal(Offset.zero);
+      size = box.size;
+    }
+    setEditableRect(
+      origin & size,
+      Rect.fromLTWH(origin.dx, origin.dy + size.height - 1, 1, 1),
+    );
+  }
+
+  /// @brief 按键事件：组词过程中不抢键（交给输入法），否则交回页面。
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_value.composing.isCollapsed) {
+      return KeyEventResult.skipRemainingHandlers;
+    }
+    return widget.onKeyEvent(node, event);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      focusNode: widget.focusNode,
+      autofocus: widget.autofocus,
+      onKeyEvent: _onKeyEvent,
+      child: widget.child,
+    );
+  }
+
+  @override
+  TextEditingValue? get currentTextEditingValue => _value;
+
+  @override
+  AutofillScope? get currentAutofillScope => null;
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    _value = value;
+    // 组词中（拼音还没选字）：先不往引擎送，等提交。
+    if (!value.composing.isCollapsed) return;
+
+    final text = value.text;
+    if (text.length < _sentinel.text.length) {
+      widget.onDelete();
+    } else if (text.length > _sentinel.text.length) {
+      final inserted = text.substring(_sentinel.text.length);
+      if (inserted.isNotEmpty) widget.onInsert(inserted);
+    }
+    // 输入法是"整段回填"的：送完立刻把哨兵写回去，下一段还能按长度差判断。
+    if (text != _sentinel.text) {
+      _value = _sentinel;
+      _connection?.setEditingState(_sentinel);
+    }
+  }
+
+  @override
+  void performAction(TextInputAction action) => widget.onAction(action);
+
+  @override
+  void connectionClosed() {
+    _connection = null;
+  }
+
+  @override
+  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+
+  @override
+  void showAutocorrectionPromptRect(int start, int end) {}
+
+  @override
+  void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  @override
+  void insertTextPlaceholder(Size size) {}
+
+  @override
+  void removeTextPlaceholder() {}
+
+  @override
+  void showToolbar() {}
+}
+
 /// @brief 新渲染引擎（isolate 解析 + 自绘 painter）的可视化验证页。
 ///
 /// 目的：不接 SSH 也能在真机上**肉眼**确认这条链路是活的：
@@ -105,8 +369,12 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   /// @brief 隐藏输入接收器的焦点（键盘/输入法都挂在它上面）。
   final FocusNode _inputFocus = FocusNode(debugLabel: 'engine-demo-input');
 
-  /// @brief 隐藏输入接收器的文本缓冲；每次收完立刻清空。
-  final TextEditingController _inputController = TextEditingController();
+  /// @brief 隐藏输入接收器本身：自己持有 `TextInputConnection` 的那一层。
+  ///
+  /// 页面里的 `_showKeyboard()` 需要直接调它 `showKeyboard()`，所以用 GlobalKey
+  /// 拿到 State（xterm 的 `TerminalView` 内部也是这么干的）。
+  final GlobalKey<DemoTextInputState> _inputKey =
+      GlobalKey<DemoTextInputState>();
 
   /// @brief 「灌 200KB」的计时器：点击 → 第一帧补丁到达。
   Stopwatch? _floodWatch;
@@ -145,8 +413,14 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   void initState() {
     super.initState();
     unawaited(_boot());
-    // 进页面就聚焦并顶出软键盘（和终端页一样：先让焦点 attach 稳下来）。
-    unawaited(_showKeyboard());
+    // 进页面就聚焦并顶出软键盘，但**必须在首帧之后**：`initState` 里焦点节点还没
+    // 挂到焦点树上，那时 `requestFocus()` 会被静默丢弃（真机表现就是"进页面没键盘、
+    // 点一下才有"）。这是排查过的坑之一，与线上终端页一致（那边是连上之后才弹，
+    // 天然在首帧之后）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_showKeyboard());
+    });
   }
 
   /// @brief 启动引擎、订阅补丁，然后灌入固定脚本。
@@ -173,11 +447,20 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
     _engine?.write(bytes);
   }
 
-  /// @brief 输入法送来文本时的回调：原样转发，然后清空缓冲。
-  void _onTextChanged(String text) {
+  /// @brief 输入法提交的文本：换行统一翻成终端的 `\r`，再交给引擎。
+  void _onInsertText(String text) {
     if (text.isEmpty) return;
-    _input.sendText(text);
-    _inputController.clear();
+    _input.sendText(text.replaceAll('\n', '\r'));
+  }
+
+  /// @brief 输入法要删一个字符（哨兵长度变短）：走退格转义序列。
+  void _onDeleteText() {
+    _sendToEngine('\x7f');
+  }
+
+  /// @brief 输入法的动作键：`done` 当回车用（与线上终端键栏一致）。
+  void _onInputAction(TextInputAction action) {
+    if (action == TextInputAction.done) _sendToEngine('\r');
   }
 
   /// @brief 隐藏接收器上的按键：只认按下/连发，翻译成转义序列。
@@ -192,23 +475,50 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
 
   /// @brief 聚焦隐藏接收器并请求系统弹出软键盘。
   ///
-  /// 焦点 attach 存在时序差：`requestFocus()` 之后立刻 `TextInput.show` 在部分
-  /// 机型上会被忽略，所以中间留一点延迟，再 `unfocus()` → `requestFocus()`
-  /// 强制走一次文本输入客户端 attach（与 `terminal_page.dart` 的 `_showSoftKeyboard`
-  /// 同一套处理，那边不能改，这里只照抄做法）。
+  /// **逐行照抄 `terminal_page.dart` 的 `_showSoftKeyboard()`**（那一页用户天天用，
+  /// 是唯一可信的参照）：先抢焦点 → 80ms → `unfocus()` → 60ms → 再抢焦点
+  /// （强制走一次文本输入客户端 attach，否则"键盘弹着但打字没反应"）→ 120ms →
+  /// `TextInput.show` → 600ms → 再抢一次焦点 + 再 show 一次（补上"弹出输入法"与
+  /// "客户端真正挂上"之间的时序差）。
+  ///
+  /// 与线上页唯一的差别是"谁持有连接"：线上是 xterm 的 `TerminalView`，这里是
+  /// [DemoTextInput]；两处都在焦点到达时自己 `TextInput.attach`，所以这里的
+  /// `TextInput.show` 不是空转。
   Future<void> _showKeyboard() async {
+    _inputFocus.requestFocus();
     await Future<void>.delayed(const Duration(milliseconds: 80));
+    if (!mounted) return;
+    _inputFocus.unfocus();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
     if (!mounted) return;
     _inputFocus.requestFocus();
     await Future<void>.delayed(const Duration(milliseconds: 120));
     if (!mounted) return;
-    _inputFocus.unfocus();
+    _inputKey.currentState?.showKeyboard();
+    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    if (!mounted) return;
     _inputFocus.requestFocus();
-    try {
-      await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-    } on Object {
-      // widget test 里没有真实输入法通道，忽略即可。
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    if (!mounted) return;
+    _inputKey.currentState?.showKeyboard();
+    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+  }
+
+  /// @brief 软键盘显隐切换：行为与线上终端键栏的 `Toggle Keyboard` 一致。
+  ///
+  /// 真实显隐状态**从原生侧查**（`WindowInsets.isVisible(ime())`），不自己记账：
+  /// 用户用系统手势把键盘划下去之后，Dart 侧的记账会与真实状态失配，表现就是
+  /// "这个键点了没反应"。查不到（非 Android / 通道未注册）时**总是弹**，
+  /// 保证它作为兜底按钮一定能把键盘叫出来。
+  Future<void> _toggleKeyboard() async {
+    final visible = await JuiceSystemUi.isImeVisible();
+    if (visible == true) {
+      _inputFocus.unfocus();
+      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      return;
     }
+    await _showKeyboard();
   }
 
   /// @brief 每份补丁都先进 controller；测量中的话顺便结算延迟。
@@ -273,38 +583,7 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
     _engine?.dispose();
     _controller.dispose();
     _inputFocus.dispose();
-    _inputController.dispose();
     super.dispose();
-  }
-
-  /// @brief 隐藏输入接收器：1×1 透明 TextField，只负责把键/文本交出去。
-  Widget _buildInputReceiver() {
-    return SizedBox(
-      width: 1,
-      height: 1,
-      child: Opacity(
-        opacity: 0,
-        child: Focus(
-          onKeyEvent: _onKeyEvent,
-          child: TextField(
-            key: const ValueKey<String>('engine-demo-input'),
-            focusNode: _inputFocus,
-            controller: _inputController,
-            autofocus: true,
-            showCursor: false,
-            enableInteractiveSelection: false,
-            autocorrect: false,
-            enableSuggestions: false,
-            keyboardType: TextInputType.text,
-            textInputAction: TextInputAction.done,
-            style: const TextStyle(fontSize: 1, color: Color(0x00000000)),
-            decoration: const InputDecoration.collapsed(hintText: ''),
-            onChanged: _onTextChanged,
-            onSubmitted: (_) => _sendToEngine('\r'),
-          ),
-        ),
-      ),
-    );
   }
 
   @override
@@ -313,6 +592,13 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
       appBar: AppBar(
         title: const Text('新终端引擎（实验）'),
         actions: <Widget>[
+          // 兜底：软键盘怎么都唤不起来时，这个键必须能把它叫出来
+          // （行为与线上终端键栏的 `Toggle Keyboard` 一致：可见就收起，不可见就弹）。
+          TextButton(
+            key: const ValueKey<String>('engine-demo-keyboard'),
+            onPressed: () => unawaited(_toggleKeyboard()),
+            child: const Text('键盘'),
+          ),
           TextButton(
             onPressed: _engine == null ? null : _flood,
             child: const Text('灌 200KB'),
@@ -322,20 +608,31 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
       body: _error != null
           ? Center(child: Text('引擎启动失败：$_error'))
           : GestureDetector(
-              // 键盘被系统收起后，点一下屏幕重新聚焦并弹出。
+              // 键盘被系统收起后，点一下屏幕重新聚焦并弹出（线上终端页也是点击弹出）。
               onTap: () => unawaited(_showKeyboard()),
               behavior: HitTestBehavior.opaque,
-              child: Column(
-                children: <Widget>[
-                  Expanded(
-                    child: TerminalScreenView(
-                      controller: _controller,
-                      theme: _theme,
-                      padding: const EdgeInsets.all(4),
+              // 隐藏输入接收器**包住整块内容**：它自己持有 TextInputConnection，
+              // 焦点的几何位置就是这一整块可见区域 —— 这样输入法不会因为
+              // "编辑框不可见/尺寸为零"而忽略显示请求。
+              child: DemoTextInput(
+                key: _inputKey,
+                focusNode: _inputFocus,
+                autofocus: true,
+                onInsert: _onInsertText,
+                onDelete: _onDeleteText,
+                onAction: _onInputAction,
+                onKeyEvent: _onKeyEvent,
+                child: Column(
+                  children: <Widget>[
+                    Expanded(
+                      child: TerminalScreenView(
+                        controller: _controller,
+                        theme: _theme,
+                        padding: const EdgeInsets.all(4),
+                      ),
                     ),
-                  ),
-                  _buildInputReceiver(),
-                ],
+                  ],
+                ),
               ),
             ),
     );
