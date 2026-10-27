@@ -20,7 +20,38 @@ import 'package:xterm/xterm.dart';
 /// 行原点取整/背景铺满范围）与宽字符占位，这类偏差看截图看不出来，
 /// 比像素才露馅。
 void main() {
-  testWidgets('TerminalScreenView 与 xterm TerminalView 逐像素一致', (tester) async {
+  for (final scenario in _scenarios) {
+    _runParityTest(scenario);
+  }
+}
+
+/// @brief 一组比对参数：两边必须用**同一个** [TextScaler]。
+///
+/// 为什么要参数化：系统字号 >1 时 xterm 的 `TerminalView` 会跟着放大
+/// （`terminal_view.dart:233`：`widget.textScaler ?? MediaQuery.textScalerOf(context)`），
+/// 自绘侧如果只按 `fontSize` 画就会偏小 —— 这类几何差异只能靠"同一缩放
+/// 值下两边逐像素比"才能锁住。
+class _Scenario {
+  const _Scenario(this.label, this.textScaler);
+
+  /// @brief 测试名/日志里用的标签。
+  final String label;
+
+  /// @brief 两边共用的字号缩放。
+  final TextScaler textScaler;
+}
+
+/// @brief 至少覆盖"不缩放"与"系统字号 1.3 倍"两组。
+const _scenarios = <_Scenario>[
+  _Scenario('noScaling', TextScaler.noScaling),
+  _Scenario('linear(1.3)', TextScaler.linear(1.3)),
+];
+
+/// @brief 跑一组参数下的逐像素比对。
+void _runParityTest(_Scenario scenario) {
+  testWidgets(
+    'TerminalScreenView 与 xterm TerminalView 逐像素一致 (${scenario.label})',
+    (tester) async {
     // 固定画布尺寸（两边完全相同）。
     const surface = Size(400, 200);
     final screenKey = GlobalKey();
@@ -48,8 +79,9 @@ void main() {
                 xtermTerminal,
                 theme: _theme(),
                 textStyle: _textStyle(),
-                // 与自绘侧一致：不跟随系统字号缩放。
-                textScaler: TextScaler.noScaling,
+                // 与自绘侧传**同一个** TextScaler（xterm 的构造参数优先于
+                // MediaQuery，见 `terminal_view.dart:233`）。
+                textScaler: scenario.textScaler,
                 readOnly: true,
                 autofocus: false,
               ),
