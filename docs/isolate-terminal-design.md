@@ -83,6 +83,40 @@
    需要本地缓存视口 + 预测滚动。
 4. **洪峰期仍要丢弃**：电梯效应不变 —— isolate 解析再快也有限，保留 3076 的保尾策略作为兜底。
 
+## 4.5 xterm 4.0.0 的取 cell 接口（M2b 入口，已核对源码）
+
+`BufferLine` **不**暴露 `BufferCell` 对象，而是填充式接口：
+
+```dart
+// lib/src/core/buffer/line.dart:64
+void getCellData(int index, CellData cellData);
+```
+
+`CellData` 的字段是**裸整数**，不是解析后的颜色对象：
+
+```dart
+class CellData {
+  int foreground;   // 调色板索引 / 打包后的颜色
+  int background;
+  int flags;        // 粗体、下划线、反显等位标志
+  int content;      // 字符码位（宽字符占两个 cell，第二格通常为 0）
+}
+```
+
+因此 M2b 的协议应当是「每 cell 四个 int」，由 UI 侧用 `TerminalTheme` 解析成实际颜色：
+
+```dart
+class CellSnapshot {
+  final int content;   // 码位
+  final int foreground; // 裸值，交给 painter 按主题解析
+  final int background;
+  final int flags;
+}
+```
+
+这样跨 isolate 传递不产生对象膨胀（一行 = 一个 `Int32List`，按 4 个 int 一 cell 平铺），
+也避免了在引擎侧解析颜色、在 UI 侧又解析一次的重复工作。
+
 ## 5. 明确的取舍
 
 这套改造是**重写终端表现层**，不是打补丁。它的价值是"交互永远优先"，代价是
