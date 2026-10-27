@@ -35,6 +35,21 @@ class TerminalScreenController extends ChangeNotifier {
   int get rowsCount => _rowCount;
   int _rowCount = 0;
 
+  /// @brief 是否绘制光标（对应 xterm 的 `Terminal.cursorVisibleMode`）。
+  ///
+  /// 为什么不放进 [ScreenPatch]：光标可见性是**会话级**状态（`\x1b[?25l`
+  /// 切换），而补丁只描述脏行内容；把它放在这里，调用方既能跟引擎的
+  /// 可见性走，也能在"只比对画面内容"的场景（例如
+  /// `test/terminal_screen_parity_test.dart`）关掉它。
+  bool get cursorVisible => _cursorVisible;
+  set cursorVisible(bool value) {
+    if (value == _cursorVisible) return;
+    _cursorVisible = value;
+    notifyListeners();
+  }
+
+  bool _cursorVisible = true;
+
   /// @brief 应用一份补丁。
   void applyPatch(ScreenPatch patch) {
     final reset = patch.full ||
@@ -116,6 +131,7 @@ class TerminalScreenView extends StatelessWidget {
             cols: controller.cols,
             cursorX: controller.cursorX,
             cursorY: controller.cursorY,
+            cursorVisible: controller.cursorVisible,
             theme: theme,
             fontFamily: fontFamily,
             fontSize: fontSize,
@@ -135,6 +151,7 @@ class _ScreenPainter extends CustomPainter {
     required this.cols,
     required this.cursorX,
     required this.cursorY,
+    required this.cursorVisible,
     required this.theme,
     required this.fontFamily,
     required this.fontSize,
@@ -146,6 +163,7 @@ class _ScreenPainter extends CustomPainter {
   final int cols;
   final int cursorX;
   final int cursorY;
+  final bool cursorVisible;
   final TerminalTheme theme;
   final String fontFamily;
   final double fontSize;
@@ -186,7 +204,7 @@ class _ScreenPainter extends CustomPainter {
     }
 
     // 光标：方块，半透明底色 + 取反边框。
-    if (cursorY >= 0 && cursorY < rows.length && cursorX >= 0) {
+    if (cursorVisible && cursorY >= 0 && cursorY < rows.length && cursorX >= 0) {
       final rect = RRect.fromRectAndRadius(
         Rect.fromLTWH(
           padding.left + cursorX * cellWidth,
@@ -387,6 +405,7 @@ class _ScreenPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_ScreenPainter oldDelegate) {
+    if (oldDelegate.cursorVisible != cursorVisible) return true;
     if (oldDelegate.cursorX != cursorX || oldDelegate.cursorY != cursorY) {
       return true;
     }

@@ -7,6 +7,7 @@ import '../app/juice_colors.dart';
 import '../app/juice_theme.dart';
 import '../app/settings_controller.dart';
 import '../data/juice_database.dart';
+import '../terminal/engine/terminal_engine_demo_page.dart';
 import '../terminal/terminal_pickers.dart';
 import '../widgets/juice_alert_dialog.dart';
 import '../widgets/juice_dialogs.dart';
@@ -218,6 +219,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 currentValue: '${_settings.terminalKeyboardPosition}',
                 onChanged: (value) => _settings
                     .setTerminalKeyboardPosition(int.tryParse(value) ?? 0),
+              ),
+              // 调试入口：新渲染引擎（isolate 解析 + 自绘 painter）的可视化验证页。
+              // 非原版条目，样式沿用同一套 `_SettingsRow`。
+              _SettingsRow(
+                title: '新终端引擎（实验）',
+                subtitle: 'isolate 解析 + 自绘渲染（调试入口）',
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const TerminalEngineDemoPage(),
+                  ),
+                ),
               ),
             ]),
             // --- 分组 4：Mosh（`@string/mosh`，key `mosh`）---
