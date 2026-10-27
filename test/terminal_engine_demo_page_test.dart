@@ -4,9 +4,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:juice_ssh_flutter/terminal/engine/terminal_engine_demo_page.dart';
 import 'package:juice_ssh_flutter/terminal/engine/terminal_screen_view.dart';
 
-/// 把页面推到「隐藏接收器已就绪」的时刻（`_showKeyboard` 里有两段延迟）。
+/// 把页面推到「隐藏接收器已就绪」的时刻（`_showKeyboard` 里有两段延迟 + 600ms 补弹）。
 Future<void> _pumpReady(WidgetTester tester) async {
-  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pump(const Duration(milliseconds: 1200));
+}
+
+/// [tester.testTextInput.log] 里出现过的输入法通道方法名（按调用顺序）。
+List<String> _textInputCalls(WidgetTester tester) {
+  return tester.testTextInput.log
+      .map((MethodCall call) => call.method)
+      .toList();
 }
 
 void main() {
@@ -28,18 +35,35 @@ void main() {
     await _pumpReady(tester);
   });
 
-  testWidgets('隐藏输入接收器存在并自动获得焦点', (tester) async {
+  // 这个用例是本次缺陷的回归护栏：上一版只断言"接收器存在且 autofocus"，
+  // 于是隐藏的 1×1 TextField **在真机上根本没建立 TextInputConnection**
+  // （`dumpsys input_method` 里 `mServedInputConnection=null`）、键盘压根没弹出，
+  // 测试却全绿。这里直接断言平台通道上真的发生了"建客户端 + 请求显示"。
+  testWidgets('进页面真的向输入法请求显示（setClient + show）', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: TerminalEngineDemoPage()),
     );
     await _pumpReady(tester);
 
-    final finder = find.byKey(const ValueKey<String>('engine-demo-input'));
-    expect(finder, findsOneWidget);
+    final calls = _textInputCalls(tester);
+    expect(calls, contains('TextInput.setClient'),
+        reason: '必须真的建立 TextInputConnection，否则 show 是空转');
+    expect(calls, contains('TextInput.show'),
+        reason: '必须真的向输入法请求显示');
 
-    final field = tester.widget<TextField>(finder);
-    expect(field.focusNode, isNotNull);
-    expect(field.focusNode!.hasFocus, isTrue);
+    // 顺序：先建客户端，再请求显示。
+    final setClientAt = calls.indexOf('TextInput.setClient');
+    final firstShowAt = calls.indexOf('TextInput.show');
+    expect(setClientAt, lessThan(firstShowAt));
+
+    // 建连时把真实几何位置交给系统（输入法据此判断编辑框可见）。
+    expect(calls, contains('TextInput.setEditableSizeAndTransform'));
+
+    // 隐藏接收器持有焦点（软键盘的输入要能落到它身上）。
+    final receiver = tester.widget<DemoTextInput>(
+      find.byType(DemoTextInput),
+    );
+    expect(receiver.focusNode.hasFocus, isTrue);
 
     // 方向键等按键走 `Focus.onKeyEvent`，不应抛异常。
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
@@ -48,18 +72,59 @@ void main() {
     expect(find.byType(TerminalScreenView), findsOneWidget);
   });
 
-  testWidgets('输入法文本送进接收器后立刻清空缓冲', (tester) async {
+  testWidgets('「键盘」按钮兜底：点了必定向输入法请求显示', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: TerminalEngineDemoPage()),
     );
     await _pumpReady(tester);
 
-    final finder = find.byKey(const ValueKey<String>('engine-demo-input'));
-    await tester.enterText(finder, 'ls -l');
-    await tester.pump();
+    final before = _textInputCalls(tester)
+        .where((String m) => m == 'TextInput.show')
+        .length;
 
-    // 缓冲清空 → 内容不会在页面上重复堆积。
-    expect(tester.widget<TextField>(finder).controller!.text, isEmpty);
+    final button = find.byKey(const ValueKey<String>('engine-demo-keyboard'));
+    expect(button, findsOneWidget);
+    await tester.tap(button);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1200));
+
+    final after = _textInputCalls(tester)
+        .where((String m) => m == 'TextInput.show')
+        .length;
+    expect(after, greaterThan(before),
+        reason: '兜底按钮点下去必须重新请求输入法显示');
+  });
+
+  testWidgets('输入法文本送进接收器：整段增量交给引擎', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: TerminalEngineDemoPage()),
+    );
+    await _pumpReady(tester);
+
+    final state = tester.state<DemoTextInputState>(find.byType(DemoTextInput));
+    expect(state.hasInputConnection, isTrue,
+        reason: '连接必须在进页面时就建好');
+
+    // 输入法是"整段回填"的：哨兵（两空格）+ 增量。
+    state.updateEditingValue(
+      const TextEditingValue(
+        text: '  ls -l',
+        selection: TextSelection.collapsed(offset: 7),
+      ),
+    );
+    await tester.pump();
+    // 送完立刻把哨兵写回去，下一段还能按长度差判断。
+    expect(state.currentTextEditingValue?.text, '  ');
+
+    // 删一个字符走退格分支，不应抛异常。
+    state.updateEditingValue(
+      const TextEditingValue(
+        text: ' ',
+        selection: TextSelection.collapsed(offset: 1),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(TerminalScreenView), findsOneWidget);
   });
 
   test('DemoTerminalInput：可打印字符原样转发', () {
