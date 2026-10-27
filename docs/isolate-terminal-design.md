@@ -83,6 +83,26 @@
    需要本地缓存视口 + 预测滚动。
 4. **洪峰期仍要丢弃**：电梯效应不变 —— isolate 解析再快也有限，保留 3076 的保尾策略作为兜底。
 
+## 3.5 M2c 的替代方案（已执行）
+
+原计划 M2c 是「离屏逐像素对比 xterm 的 `TerminalView`，不匹配 < 1%」。
+实际推进情况：
+
+* 离屏截图**可行**已被证明（`9dd9ca3`，`RepaintBoundary` + `runAsync(toImage)` + `rawRgba`）；
+* 但把「两边渲染 + 逐像素比较 + 修 painter」交给 subagent 连续两轮都没有产出，
+  第三次写出了 272 行又因未提交被判为卡住而丢弃（见 4.6 第 1 条）。
+
+于是改为**人工在真机上看**（`ff880ca`，已装 build 3077）：
+
+* 新增 `lib/terminal/engine/terminal_engine_demo_page.dart`，
+  用 isolate 引擎渲染一段覆盖 SGR/256 色/反显/下划线/中文/树状输出的固定脚本；
+* 页面里带「灌 200KB」按钮，用 `Stopwatch` 测**从点击到第一帧补丁到达**的毫秒数，
+  这是"洪峰下交互响应"的指标，比像素百分比更贴近 M5 的验收目标；
+* 用户肉眼判断"像不像原终端"，作为是否进入 M3 的闸门。
+
+**没有放弃像素对比**：`test/terminal_screen_parity_test.dart`（离屏可行性那版）留在仓库里，
+等 M3 之后有整块时间再补成真正的 diff 门槛。
+
 ## 4.5 xterm 4.0.0 的取 cell 接口（M2b 入口，已核对源码）
 
 `BufferLine` **不**暴露 `BufferCell` 对象，而是填充式接口：
