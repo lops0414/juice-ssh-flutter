@@ -9,12 +9,14 @@ import '../../app/system_ui.dart';
 import '../terminal_themes.dart';
 import 'terminal_engine.dart';
 import 'terminal_screen_view.dart';
+import 'terminal_selection.dart';
 
 /// @brief 把一次「逻辑按键」翻译成要写给引擎的转义序列。
 ///
 /// 返回 `null` 表示这个键不归这里管（可打印字符由输入法文本通道送来）。
 String? escapeForLogicalKey(LogicalKeyboardKey key) {
-  if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+  if (key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.numpadEnter) {
     return '\r';
   }
   if (key == LogicalKeyboardKey.backspace) {
@@ -389,8 +391,20 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   Completer<int>? _inputWaiter;
 
   /// @brief 输入翻译器（把按键/文本变成引擎字节）。
-  late final DemoTerminalInput _input =
-      DemoTerminalInput(sink: _sendToEngine);
+  late final DemoTerminalInput _input = DemoTerminalInput(sink: _sendToEngine);
+
+  /// @brief 当前选区（绝对行号坐标，见 [TerminalSelection]）；null = 没选。
+  TerminalSelection? _selection;
+
+  /// @brief 最近一次复制出来的文本（非 null 时界面上显示"已复制"角标）。
+  String? _lastCopied;
+
+  /// @brief 滚动请求的**目标起始行**（绝对行号）。
+  ///
+  /// 为什么不直接用 `_controller.firstLine`：拖动会连续发好几条请求，
+  /// 补丁还没回来时 controller 里还是旧值，拿旧值当基准会**丢步**
+  /// （连着拖三格只滚一格）。这里记住"用户想要的位置"，每次都从它累加。
+  int? _pendingStart;
 
   /// @brief 当前终端配色（与线上会话同一份主题构建逻辑）。
   ///
@@ -564,15 +578,77 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
     engine.write('x');
 
     final floodMs = await floodWaiter.future;
-    final inputMs = await inputWaiter.future
-        .timeout(const Duration(seconds: 5), onTimeout: () => -1);
+    final inputMs = await inputWaiter.future.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () => -1,
+    );
     _floodWaiter = null;
     _inputWaiter = null;
     if (!mounted) return;
     final inputText = inputMs < 0 ? '5s 内无补丁' : '${inputMs}ms';
     ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('灌 200KB：首帧补丁 ${floodMs}ms；洪峰中输入延迟 $inputText')),
+    );
+  }
+
+  /// @brief 竖直拖动 → 引擎滚动请求。
+  ///
+  /// [lines] 由 [TerminalScreenView] 按格子高度换算好：正数向底部（新内容），
+  /// 负数向历史。请求是"绝对行号"的，所以连续拖动不会累积误差；
+  /// 翻过实时位置就转成 `scrollToBottom()`（回到自动跟随）。
+  void _scrollBy(int lines) {
+    final engine = _engine;
+    if (engine == null || lines == 0) return;
+    final maxStart = _controller.historyLines;
+    final base = _pendingStart ?? _controller.firstLine;
+    final target = (base + lines).clamp(0, maxStart);
+    _pendingStart = target;
+    if (target >= maxStart) {
+      engine.scrollToBottom();
+      return;
+    }
+    engine.scrollTo(fromLine: target, count: _controller.rowsCount);
+  }
+
+  /// @brief 回到实时跟随（底部）。
+  void _backToBottom() {
+    _pendingStart = null;
+    _engine?.scrollToBottom();
+    setState(() => _selection = null);
+  }
+
+  /// @brief 选区变化（长按按下 / 拖动中）：只更新画面，不发请求。
+  void _onSelectionChanged(TerminalSelection selection) {
+    setState(() => _selection = selection);
+  }
+
+  /// @brief 松手：把选区里的 cell 还原成文本并写进系统剪贴板。
+  ///
+  /// 还原规则见 [selectionToText]（宽字符整字、跳过占位格、裁行尾空白）。
+  /// 剪贴板写成功后给两个反馈：界面上的"已复制"角标（截图能抓到）
+  /// 与一条 SnackBar；另外打一行日志，方便在 AVD 上用 `logcat` 核对内容
+  /// （新版 Android 的 `dumpsys clipboard` 不一定打印文本）。
+  Future<void> _copySelection() async {
+    final selection = _selection;
+    if (selection == null) return;
+    final text = selectionToText(
+      cellRows: _controller.cellRows,
+      firstLine: _controller.firstLine,
+      cols: _controller.cols,
+      selection: selection,
+    );
+    if (text.isEmpty) return;
+    await writeClipboard(text);
+    debugPrint(
+      '[m3b] copied ${text.length} chars: '
+      '${text.replaceAll('\n', r'\n')}',
+    );
+    if (!mounted) return;
+    setState(() => _lastCopied = text);
+    ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('灌 200KB：首帧补丁 ${floodMs}ms；洪峰中输入延迟 $inputText'),
+        content: Text('已复制 ${text.length} 字符'),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
@@ -584,6 +660,55 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
     _controller.dispose();
     _inputFocus.dispose();
     super.dispose();
+  }
+
+  /// @brief 左上角"已上翻 N 行 · 回到底部"角标；没上翻时不显示。
+  ///
+  /// 这里同时是"回到实时"的唯一入口：点它 → `scrollToBottom()`，
+  /// 引擎把窗口推回底部并恢复自动跟随。
+  Widget _scrollChip(int offset) {
+    if (offset <= 0) return const SizedBox.shrink();
+    return Material(
+      color: const Color(0xCC000000),
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        key: const ValueKey<String>('demo-back-to-bottom'),
+        borderRadius: BorderRadius.circular(16),
+        onTap: _backToBottom,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Text(
+            '↑ 已上翻 $offset 行 · 回到底部',
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// @brief 右上角"已复制"角标：复制成功后出现，点一下消失。
+  ///
+  /// 为什么不用纯 SnackBar：SnackBar 两秒就走了，`adb shell screencap`
+  /// 抓不到；角标会留到下一次复制/点击，截图才算证据。
+  Widget _copiedChip() {
+    final copied = _lastCopied;
+    if (copied == null) return const SizedBox.shrink();
+    return Material(
+      color: const Color(0xCC2E7D32),
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        key: const ValueKey<String>('demo-copied'),
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => setState(() => _lastCopied = null),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Text(
+            '已复制 ${copied.length} 字符',
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -625,10 +750,32 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
                 child: Column(
                   children: <Widget>[
                     Expanded(
-                      child: TerminalScreenView(
-                        controller: _controller,
-                        theme: _theme,
-                        padding: const EdgeInsets.all(4),
+                      child: Stack(
+                        children: <Widget>[
+                          Positioned.fill(
+                            child: TerminalScreenView(
+                              controller: _controller,
+                              theme: _theme,
+                              padding: const EdgeInsets.all(4),
+                              selection: _selection,
+                              onScrollLines: _scrollBy,
+                              onSelectionChanged: _onSelectionChanged,
+                              onSelectionEnd: () => unawaited(_copySelection()),
+                            ),
+                          ),
+                          // 回看位置角标 + "回到底部"：只在真的上翻了才出现，
+                          // 依赖 controller 的滚动状态，所以要跟着它重建。
+                          Positioned(
+                            left: 8,
+                            top: 8,
+                            child: AnimatedBuilder(
+                              animation: _controller,
+                              builder: (context, _) =>
+                                  _scrollChip(_controller.scrollOffset),
+                            ),
+                          ),
+                          Positioned(right: 8, top: 8, child: _copiedChip()),
+                        ],
                       ),
                     ),
                   ],
@@ -663,6 +810,11 @@ String _script() {
   ];
   for (var i = 0; i < 20; i++) {
     b.write('├── ${entries[i % entries.length]}\r\n');
+  }
+  // 回看验证用的历史行：24 行的窗口装不下，初始只看到最后几条，
+  // 上翻（手指下滑）就能看到前面的 —— 滚动是否真的生效，肉眼与截图都能判。
+  for (var i = 0; i < 40; i++) {
+    b.write('历史行 ${i.toString().padLeft(2, '0')} · 回看验证\r\n');
   }
   b.write('\x1b[32m演示结束\x1b[0m\r\n');
   return b.toString();

@@ -26,6 +26,9 @@ class ScreenPatch {
     required this.dirtyRows,
     required this.full,
     this.dirtyCells,
+    this.firstLine = 0,
+    this.scrollOffset = 0,
+    this.historyLines = 0,
   });
 
   /// @brief 终端列数。
@@ -55,26 +58,60 @@ class ScreenPatch {
 
   /// @brief 是否整屏替换（初始化 / 尺寸变化 / 回看跳转）。
   final bool full;
+
+  /// @brief 可见窗口首行在**缓冲区里的绝对行号**（回看时非 0）。
+  ///
+  /// 选区要跨补丁稳定存在就必须用绝对行号：显示行号会随滚动改变。
+  /// UI 侧拿到它就能把"屏幕第几行"翻译成"缓冲区第几行"。
+  final int firstLine;
+
+  /// @brief 距缓冲区末尾多少行（0 = 实时跟随最新输出）。
+  final int scrollOffset;
+
+  /// @brief 最多能回看多少行（= 缓冲区总行数 - 窗口行数）。
+  final int historyLines;
 }
 
 /// @brief 引擎侧命令。
 class _EngineCommand {
   const _EngineCommand.write(this.text)
-      : op = 'write',
-        cols = 0,
-        rows = 0;
+    : op = 'write',
+      cols = 0,
+      rows = 0,
+      fromLine = 0,
+      count = 0;
 
   const _EngineCommand.resize(this.cols, this.rows)
-      : op = 'resize',
-        text = '';
+    : op = 'resize',
+      text = '',
+      fromLine = 0,
+      count = 0;
+
+  /// @brief 请求历史窗口：从绝对行号 [fromLine] 开始取 [count] 行。
+  const _EngineCommand.scroll(this.fromLine, this.count)
+    : op = 'scroll',
+      text = '',
+      cols = 0,
+      rows = 0;
+
+  /// @brief 回到实时跟随（底部）。
+  const _EngineCommand.tail()
+    : op = 'tail',
+      text = '',
+      cols = 0,
+      rows = 0,
+      fromLine = 0,
+      count = 0;
 
   const _EngineCommand.dispose()
-      : op = 'dispose',
-        text = '',
-        cols = 0,
-        rows = 0;
+    : op = 'dispose',
+      text = '',
+      cols = 0,
+      rows = 0,
+      fromLine = 0,
+      count = 0;
 
-  /// @brief 操作名：`write` / `resize` / `dispose`。
+  /// @brief 操作名：`write` / `resize` / `scroll` / `tail` / `dispose`。
   final String op;
 
   /// @brief `write` 的载荷。
@@ -85,6 +122,12 @@ class _EngineCommand {
 
   /// @brief `resize` 的行数。
   final int rows;
+
+  /// @brief `scroll` 的起始绝对行号。
+  final int fromLine;
+
+  /// @brief `scroll` 请求的行数（引擎以自身 rows 为准，留作分页扩展）。
+  final int count;
 }
 
 /// @brief 终端仿真的**后台 isolate 宿主**。
@@ -144,6 +187,20 @@ class TerminalEngine {
   void resize(int cols, int rows) =>
       _commands.send(_EngineCommand.resize(cols, rows));
 
+  /// @brief 请求一段**历史窗口**（滚动回看）。
+  ///
+  /// [fromLine] 是缓冲区的绝对行号（`patch.firstLine` 用的就是同一套坐标），
+  /// [count] 只是想取多少行；实际窗口高度由引擎的 `rows` 决定，
+  /// 越界的 [fromLine] 在引擎侧被夹紧，不会出现空白屏幕。
+  ///
+  /// 命令只是往 isolate 的端口里丢一条消息，UI 线程不等待结果，
+  /// 所以滚动不会挡住输入（输入走的也是同一个端口，按到达顺序处理）。
+  void scrollTo({required int fromLine, int count = 0}) =>
+      _commands.send(_EngineCommand.scroll(fromLine, count));
+
+  /// @brief 回到实时跟随（滚回底部），后续输出会自动把窗口推着走。
+  void scrollToBottom() => _commands.send(const _EngineCommand.tail());
+
   /// @brief 停止引擎 isolate。
   void dispose() {
     _commands.send(const _EngineCommand.dispose());
@@ -182,15 +239,33 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   // 上一次已发送的可见行，用于计算脏行。
   var lastRows = <String>[];
 
+  // 回看锚点：`null` = 实时跟随底部（新输出会把窗口推着走）；
+  // 非 null = 用户手动上翻到的**绝对起始行号**。滚动期间新输出照常解析，
+  // 只是不改变窗口 —— 这正是"滚动中不阻塞输入"的含义。
+  int? pinnedStart;
+
   // `getCellData` 是填充式接口（`line.dart:64`），`CellData` 的字段全可变
   // （`cell.dart:3-26`），所以整条 engine 生命周期里只建这一个实例反复复用，
   // 避免每帧 rows×cols 次分配。
   final cellData = CellData.empty();
 
+  /// @brief 实时跟随时的窗口起始行（缓冲区末尾往前 `rows` 行）。
+  int liveStart() => (terminal.buffer.lines.length - rows).clamp(
+    0,
+    terminal.buffer.lines.length,
+  );
+
+  /// @brief 当前窗口的起始绝对行号（回看锚点越界时夹紧到实时位置）。
+  int currentStart() {
+    final live = liveStart();
+    final pinned = pinnedStart;
+    if (pinned == null || pinned >= live) return live;
+    return pinned < 0 ? 0 : pinned;
+  }
+
   /// @brief 当前可见窗口内的行（长度恰好为 `rows`，超出缓冲区末尾的补 null）。
-  List<BufferLine?> visibleLines() {
+  List<BufferLine?> visibleLines(int start) {
     final lines = terminal.buffer.lines;
-    final start = (lines.length - rows).clamp(0, lines.length);
     final out = <BufferLine?>[];
     for (var i = start; i < start + rows && i < lines.length; i++) {
       out.add(lines[i]);
@@ -202,10 +277,10 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   }
 
   void emit({bool full = false}) {
-    final window = visibleLines();
-    final current = [
-      for (final line in window) line?.getText() ?? '',
-    ];
+    final start = currentStart();
+    final live = liveStart();
+    final window = visibleLines(start);
+    final current = [for (final line in window) line?.getText() ?? ''];
     var firstDirty = 0;
     if (!full) {
       firstDirty = current.length;
@@ -237,11 +312,15 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
         cols: cols,
         rows: rows,
         cursorX: terminal.buffer.cursorX,
-        cursorY: terminal.buffer.cursorY,
+        // 回看历史时隐藏光标：真实光标在底部窗口里，画在历史画面上是错的。
+        cursorY: start < live ? -1 : terminal.buffer.cursorY,
         firstDirtyRow: firstDirty,
         dirtyRows: current.sublist(firstDirty),
         dirtyCells: dirtyCells,
         full: full,
+        firstLine: start,
+        scrollOffset: live - start,
+        historyLines: live,
       ),
     );
   }
@@ -260,6 +339,17 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
         cols = message.cols;
         rows = message.rows;
         terminal.resize(cols, rows);
+        emit(full: true);
+      case 'scroll':
+        // 绝对行号夹到 [0, 实时起始行]：上翻到底就停住，翻过头自然回到实时。
+        final live = liveStart();
+        final target = message.fromLine < 0
+            ? 0
+            : (message.fromLine > live ? live : message.fromLine);
+        pinnedStart = target >= live ? null : target;
+        emit(full: true);
+      case 'tail':
+        pinnedStart = null;
         emit(full: true);
       case 'dispose':
         commandPort.close();

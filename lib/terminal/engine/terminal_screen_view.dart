@@ -3,11 +3,16 @@ import 'package:xterm/xterm.dart';
 
 import 'terminal_cell.dart';
 import 'terminal_engine.dart';
+import 'terminal_selection.dart';
 
 /// @brief 终端可见屏幕的状态：只由引擎发来的 [ScreenPatch] 驱动。
 ///
 /// UI **不做任何解析** —— 这里只有"每行 cell（含颜色/属性）+ 行文本 + 光标"。
 /// 行文本留着做断言/调试与"没有 cell 数据的补丁"的兜底渲染。
+///
+/// M3b 起还带滚动状态：[firstLine]（窗口首行的绝对行号）、[scrollOffset]
+/// （距底部多少行）、[historyLines]（最多能回看多少行）。三者都来自补丁，
+/// 因此在 UI 侧即可判断"要不要显示回到底部按钮"，无需再向引擎问一次。
 class TerminalScreenController extends ChangeNotifier {
   /// @brief 可见各行文本。
   List<String> get rows => _rows;
@@ -35,6 +40,20 @@ class TerminalScreenController extends ChangeNotifier {
   int get rowsCount => _rowCount;
   int _rowCount = 0;
 
+  /// @brief 当前窗口首行在缓冲区里的**绝对行号**（回看时非 0）。
+  ///
+  /// 选区的行坐标与它同一套坐标系，滚动手势也用它算目标行号。
+  int get firstLine => _firstLine;
+  int _firstLine = 0;
+
+  /// @brief 距缓冲区末尾多少行（0 = 实时跟随底部）。
+  int get scrollOffset => _scrollOffset;
+  int _scrollOffset = 0;
+
+  /// @brief 最多能回看多少行（= 缓冲区总行数 - 窗口行数）。
+  int get historyLines => _historyLines;
+  int _historyLines = 0;
+
   /// @brief 是否绘制光标（对应 xterm 的 `Terminal.cursorVisibleMode`）。
   ///
   /// 为什么不放进 [ScreenPatch]：光标可见性是**会话级**状态（`\x1b[?25l`
@@ -52,9 +71,8 @@ class TerminalScreenController extends ChangeNotifier {
 
   /// @brief 应用一份补丁。
   void applyPatch(ScreenPatch patch) {
-    final reset = patch.full ||
-        _rows.length != patch.rows ||
-        _cols != patch.cols;
+    final reset =
+        patch.full || _rows.length != patch.rows || _cols != patch.cols;
     final nextRows = reset
         ? List<String>.filled(patch.rows, '')
         : List<String>.from(_rows);
@@ -85,7 +103,63 @@ class TerminalScreenController extends ChangeNotifier {
     _rowCount = patch.rows;
     _cursorX = patch.cursorX;
     _cursorY = patch.cursorY;
+    _firstLine = patch.firstLine;
+    _scrollOffset = patch.scrollOffset;
+    _historyLines = patch.historyLines;
     notifyListeners();
+  }
+}
+
+/// @brief 屏幕上文字用的样式（painter 绘制与手势命中量格子共用同一份）。
+///
+/// 字号先过 [textScaler]：与 xterm 一致（`text_style.dart:1346-1363` 里
+/// `fontSize: textScaler.scale(size)`），格子几何才跟着系统字号一起变。
+TextStyle terminalTextStyle({
+  required TerminalTheme theme,
+  required String fontFamily,
+  List<String>? fontFamilyFallback,
+  required double fontSize,
+  required TextScaler textScaler,
+}) => TextStyle(
+  fontFamily: fontFamily,
+  fontFamilyFallback: fontFamilyFallback,
+  fontSize: textScaler.scale(fontSize),
+  color: theme.foreground,
+  height: 1.2,
+);
+
+/// @brief 单元格网格尺寸（一个字符格多宽多高）。
+///
+/// 手势落点 → (列, 行) 的换算必须有**与 painter 完全一致**的格子尺寸，
+/// 否则长按选中的格子会和手指错开。所以两边都走 [measure]。
+class TerminalGridMetrics {
+  /// @brief 构造。
+  const TerminalGridMetrics({
+    required this.cellWidth,
+    required this.cellHeight,
+  });
+
+  /// @brief 单格宽度（用 `'M'` 量出来，同 xterm `ui/char_metrics.dart`）。
+  final double cellWidth;
+
+  /// @brief 单格高度（= 一行文本的 layout 高度，含 `height: 1.2`）。
+  final double cellHeight;
+
+  /// @brief 是否可用（字体还没加载好时会是 0）。
+  bool get isValid => cellWidth > 0 && cellHeight > 0;
+
+  /// @brief 用给定样式量出格子尺寸。
+  static TerminalGridMetrics measure(TextStyle style) {
+    final probe = TextPainter(
+      text: TextSpan(text: 'M', style: style),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final metrics = TerminalGridMetrics(
+      cellWidth: probe.width,
+      cellHeight: probe.height,
+    );
+    probe.dispose();
+    return metrics;
   }
 }
 
@@ -93,7 +167,16 @@ class TerminalScreenController extends ChangeNotifier {
 ///
 /// 目的：解析在引擎 isolate，绘制只做一次「cell → 字形」映射，
 /// 洪峰输出时 UI 线程不会因为解析被占满（返回键永远优先）。
-class TerminalScreenView extends StatelessWidget {
+///
+/// M3b 起它同时负责**滚动手势**与**选区手势**：
+/// * 竖直拖动 → `onScrollLines`（正数 = 向底部/新内容，负数 = 向历史），
+///   页面上再翻译成引擎的 `scrollTo` / `scrollToBottom`；
+/// * 长按 + 拖动 → `onSelectionChanged`（选区坐标是**绝对行号**，
+///   见 `terminal_selection.dart`），松手时 `onSelectionEnd` 让页面去复制。
+///
+/// 手势只发回调、不自己发命令：引擎还没起来、或者不想响应滚动时，
+/// 页面把回调置空即可，绘制侧完全不受影响。
+class TerminalScreenView extends StatefulWidget {
   /// @brief 构造。
   const TerminalScreenView({
     super.key,
@@ -104,6 +187,10 @@ class TerminalScreenView extends StatelessWidget {
     this.fontSize = 14,
     this.textScaler = TextScaler.noScaling,
     this.padding = EdgeInsets.zero,
+    this.selection,
+    this.onScrollLines,
+    this.onSelectionChanged,
+    this.onSelectionEnd,
   });
 
   /// @brief 屏幕状态。
@@ -124,7 +211,7 @@ class TerminalScreenView extends StatelessWidget {
   /// @brief **未缩放**字号。
   ///
   /// 真正落到 `TextStyle` 上的是 `textScaler.scale(fontSize)`，见
-  /// [_ScreenPainter.scaledFontSize]。
+  /// [terminalTextStyle]。
   final double fontSize;
 
   /// @brief 系统字号缩放。
@@ -143,31 +230,161 @@ class TerminalScreenView extends StatelessWidget {
   /// @brief 外边距。
   final EdgeInsets padding;
 
+  /// @brief 当前选区（绝对行号坐标，见 [TerminalSelection]）；null = 无选区。
+  final TerminalSelection? selection;
+
+  /// @brief 竖直拖动的滚动请求：正数向底部（新内容），负数向历史。
+  ///
+  /// 单位是**行**，已按格子高度换算并去掉零头（零头留在 State 里继续累积，
+  /// 所以慢速拖动也不会"一格都滚不动"）。
+  final void Function(int lines)? onScrollLines;
+
+  /// @brief 选区变化（长按按下 / 拖动中）。
+  final void Function(TerminalSelection selection)? onSelectionChanged;
+
+  /// @brief 选区手势结束（松手），页面通常在这里复制。
+  final VoidCallback? onSelectionEnd;
+
+  @override
+  State<TerminalScreenView> createState() => _TerminalScreenViewState();
+}
+
+class _TerminalScreenViewState extends State<TerminalScreenView> {
+  /// @brief 还没攒够一格高度的拖动像素（慢速拖动靠它累积成行）。
+  double _dragPixels = 0;
+
+  /// @brief 本控件自己起的选区（父级没回填 [TerminalScreenView.selection] 时兜底）。
+  ///
+  /// 为什么要有它：拖动会连续发好几个 move 事件，而父级把选区喂回来要等一次
+  /// 重建；只认 `widget.selection` 的话，这中间的事件全被丢掉，
+  /// 表现就是"拖了半天只选中一格"。
+  TerminalSelection? _activeSelection;
+
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        return CustomPaint(
-          painter: _ScreenPainter(
-            rows: controller.rows,
-            cellRows: controller.cellRows,
-            cols: controller.cols,
-            cursorX: controller.cursorX,
-            cursorY: controller.cursorY,
-            cursorVisible: controller.cursorVisible,
-            theme: theme,
-            fontFamily: fontFamily,
-            fontFamilyFallback: fontFamilyFallback,
-            fontSize: fontSize,
-            textScaler: textScaler,
-            padding: padding,
-          ),
-          child: const SizedBox.expand(),
-        );
-      },
+    final style = terminalTextStyle(
+      theme: widget.theme,
+      fontFamily: widget.fontFamily,
+      fontFamilyFallback: widget.fontFamilyFallback,
+      fontSize: widget.fontSize,
+      textScaler: widget.textScaler,
+    );
+    final metrics = TerminalGridMetrics.measure(style);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (_) => _dragPixels = 0,
+      onVerticalDragUpdate: (details) => _onDrag(details, metrics),
+      onVerticalDragEnd: (_) => _dragPixels = 0,
+      onLongPressStart: (details) => _onLongPressStart(details, metrics),
+      onLongPressMoveUpdate: (details) => _onLongPressMove(details, metrics),
+      onLongPressEnd: (_) => widget.onSelectionEnd?.call(),
+      child: AnimatedBuilder(
+        animation: widget.controller,
+        builder: (context, _) {
+          return CustomPaint(
+            painter: _ScreenPainter(
+              rows: widget.controller.rows,
+              cellRows: widget.controller.cellRows,
+              cols: widget.controller.cols,
+              cursorX: widget.controller.cursorX,
+              cursorY: widget.controller.cursorY,
+              cursorVisible: widget.controller.cursorVisible,
+              selection: widget.selection ?? _activeSelection,
+              firstLine: widget.controller.firstLine,
+              theme: widget.theme,
+              fontFamily: widget.fontFamily,
+              fontFamilyFallback: widget.fontFamilyFallback,
+              fontSize: widget.fontSize,
+              textScaler: widget.textScaler,
+              padding: widget.padding,
+            ),
+            child: const SizedBox.expand(),
+          );
+        },
+      ),
     );
   }
+
+  /// @brief 拖动 → 滚动行数。
+  ///
+  /// 方向约定：手指**上滑**（`delta.dy < 0`）时内容往"更新的那一端"走，
+  /// 也就是往底部滚；取反后累加，正值 = 向底部，交给页面的 `onScrollLines`。
+  void _onDrag(DragUpdateDetails details, TerminalGridMetrics metrics) {
+    final onScroll = widget.onScrollLines;
+    if (onScroll == null || !metrics.isValid) return;
+    _dragPixels += -details.delta.dy;
+    final steps = (_dragPixels / metrics.cellHeight).truncate();
+    if (steps == 0) return;
+    _dragPixels -= steps * metrics.cellHeight;
+    onScroll(steps);
+  }
+
+  /// @brief 长按按下：以落点格子为锚点新建选区。
+  void _onLongPressStart(
+    LongPressStartDetails details,
+    TerminalGridMetrics metrics,
+  ) {
+    final onChanged = widget.onSelectionChanged;
+    if (onChanged == null) return;
+    final cell = _cellAt(details.localPosition, metrics);
+    if (cell == null) return;
+    final selection = TerminalSelection.cell(cell.line, cell.column);
+    _activeSelection = selection;
+    onChanged(selection);
+  }
+
+  /// @brief 长按拖动：把选区拉伸到落点（锚点不变）。
+  void _onLongPressMove(
+    LongPressMoveUpdateDetails details,
+    TerminalGridMetrics metrics,
+  ) {
+    final onChanged = widget.onSelectionChanged;
+    final current = widget.selection ?? _activeSelection;
+    if (onChanged == null || current == null) return;
+    final cell = _cellAt(details.localPosition, metrics);
+    if (cell == null) return;
+    final selection = current.extendTo(cell.line, cell.column);
+    _activeSelection = selection;
+    onChanged(selection);
+  }
+
+  /// @brief 落点 → (绝对行号, 列)；越界/几何不可用时返回 null。
+  _HitCell? _cellAt(Offset local, TerminalGridMetrics metrics) {
+    if (!metrics.isValid) return null;
+    final cols = widget.controller.cols;
+    final rows = widget.controller.rowsCount;
+    if (cols <= 0 || rows <= 0) return null;
+    final column = _floorTo(
+      (local.dx - widget.padding.left) / metrics.cellWidth,
+      cols - 1,
+    );
+    final row = _floorTo(
+      (local.dy - widget.padding.top) / metrics.cellHeight,
+      rows - 1,
+    );
+    // 选区的行是**缓冲区绝对行号**：显示行 0 对应 firstLine。
+    return _HitCell(widget.controller.firstLine + row, column);
+  }
+
+  /// @brief 把浮点格号向下取整并夹到 `[0, max]`（拖到边缘外也能选到边缘格）。
+  static int _floorTo(double value, int max) {
+    final index = value.floor();
+    if (index < 0) return 0;
+    if (index > max) return max;
+    return index;
+  }
+}
+
+/// @brief 手势落点命中的格子。
+class _HitCell {
+  const _HitCell(this.line, this.column);
+
+  /// @brief 缓冲区绝对行号。
+  final int line;
+
+  /// @brief 列。
+  final int column;
 }
 
 class _ScreenPainter extends CustomPainter {
@@ -178,6 +395,8 @@ class _ScreenPainter extends CustomPainter {
     required this.cursorX,
     required this.cursorY,
     required this.cursorVisible,
+    required this.selection,
+    required this.firstLine,
     required this.theme,
     required this.fontFamily,
     required this.fontFamilyFallback,
@@ -192,6 +411,13 @@ class _ScreenPainter extends CustomPainter {
   final int cursorX;
   final int cursorY;
   final bool cursorVisible;
+
+  /// @brief 当前选区（绝对行号坐标）；null = 没有选区。
+  final TerminalSelection? selection;
+
+  /// @brief 显示行 0 对应的**绝对行号**（回看时非 0）。
+  final int firstLine;
+
   final TerminalTheme theme;
   final String fontFamily;
   final List<String>? fontFamilyFallback;
@@ -215,13 +441,13 @@ class _ScreenPainter extends CustomPainter {
   /// 这正是系统字号 >1 时自绘侧原来缺的那一截。
   double get scaledFontSize => textScaler.scale(fontSize);
 
-  TextStyle get _style => TextStyle(
-        fontFamily: fontFamily,
-        fontFamilyFallback: fontFamilyFallback,
-        fontSize: scaledFontSize,
-        color: theme.foreground,
-        height: 1.2,
-      );
+  TextStyle get _style => terminalTextStyle(
+    theme: theme,
+    fontFamily: fontFamily,
+    fontFamilyFallback: fontFamilyFallback,
+    fontSize: fontSize,
+    textScaler: textScaler,
+  );
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -229,26 +455,32 @@ class _ScreenPainter extends CustomPainter {
     canvas.drawRect(Offset.zero & size, paint);
 
     // 单元格尺寸：用同字体的 'M' 量出宽度，高度由行高给出。
-    final probe = TextPainter(
-      text: TextSpan(text: 'M', style: _style),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    final cellWidth = probe.width;
-    final cellHeight = probe.height;
-    probe.dispose();
-    if (cellWidth <= 0 || cellHeight <= 0) return;
+    // 与手势命中用同一份度量（`TerminalGridMetrics.measure`），保证指哪选哪。
+    final metrics = TerminalGridMetrics.measure(_style);
+    final cellWidth = metrics.cellWidth;
+    final cellHeight = metrics.cellHeight;
+    if (!metrics.isValid) return;
 
     for (var y = 0; y < rows.length; y++) {
       final line = y < cellRows.length ? cellRows[y] : null;
-      if (line != null && line.length >= cols * TerminalCell.intsPerCell) {
-        _paintCellRow(canvas, line, y, cellWidth, cellHeight);
+      final hasCells =
+          line != null && line.length >= cols * TerminalCell.intsPerCell;
+      final selected = _selectionRange(y, hasCells ? line : null);
+      if (hasCells) {
+        _paintCellRow(canvas, line, y, cellWidth, cellHeight, selected);
       } else {
+        if (selected != null) {
+          _paintSelection(canvas, selected, y, cellWidth, cellHeight);
+        }
         _paintTextRow(canvas, rows[y], y, cellWidth, cellHeight);
       }
     }
 
     // 光标：方块，半透明底色 + 取反边框。
-    if (cursorVisible && cursorY >= 0 && cursorY < rows.length && cursorX >= 0) {
+    if (cursorVisible &&
+        cursorY >= 0 &&
+        cursorY < rows.length &&
+        cursorX >= 0) {
       final rect = RRect.fromRectAndRadius(
         Rect.fromLTWH(
           padding.left + cursorX * cellWidth,
@@ -260,6 +492,50 @@ class _ScreenPainter extends CustomPainter {
       );
       canvas.drawRRect(rect, Paint()..color = theme.cursor);
     }
+  }
+
+  /// @brief 第 [y] 行要画的选区列区间（已按宽字符整字对齐）；没有选区返回 null。
+  ///
+  /// [row] 是这一行的 cell 数据，用来判断宽字符；没有 cell 数据时按原区间画。
+  ColumnRange? _selectionRange(int y, CellRow? row) {
+    final sel = selection;
+    if (sel == null || cols <= 0) return null;
+    final range = sel.rangeForLine(firstLine + y, cols);
+    if (range == null) return null;
+    var start = range.start;
+    var end = range.end;
+    if (row != null && row.length >= cols * TerminalCell.intsPerCell) {
+      // 高亮也按整字画：只高亮半个中文比不高亮更难看。
+      if (start > 0 &&
+          TerminalCell.widthOf(row[(start - 1) * TerminalCell.intsPerCell]) ==
+              2) {
+        start -= 1;
+      }
+      if (end + 1 < cols &&
+          TerminalCell.widthOf(row[end * TerminalCell.intsPerCell]) == 2) {
+        end += 1;
+      }
+    }
+    return ColumnRange(start, end);
+  }
+
+  /// @brief 铺一行选区的底色（半透明，画在文字下面）。
+  void _paintSelection(
+    Canvas canvas,
+    ColumnRange range,
+    int y,
+    double cellWidth,
+    double cellHeight,
+  ) {
+    canvas.drawRect(
+      Rect.fromLTWH(
+        padding.left + range.start * cellWidth,
+        padding.top + y * cellHeight,
+        range.length * cellWidth,
+        cellHeight,
+      ),
+      Paint()..color = theme.selection,
+    );
   }
 
   /// @brief 按 cell 画一整行：背景逐 cell 铺，文字按「同样式的连续 run」合并。
@@ -282,6 +558,7 @@ class _ScreenPainter extends CustomPainter {
     int y,
     double cellWidth,
     double cellHeight,
+    ColumnRange? selected,
   ) {
     final top = padding.top + y * cellHeight;
 
@@ -316,6 +593,12 @@ class _ScreenPainter extends CustomPainter {
         );
       }
       x += width == 2 ? 2 : 1;
+    }
+
+    // 选区底色夹在"底色"与"文字"两遍之间：既能盖住 cell 底色，
+    // 又不会把文字糊掉（画在文字之后就成了蒙层）。
+    if (selected != null) {
+      _paintSelection(canvas, selected, y, cellWidth, cellHeight);
     }
 
     // 第 2 遍：文字，把同样式的连续 cell 合并成一段、每段只 layout 一次。
@@ -412,10 +695,12 @@ class _ScreenPainter extends CustomPainter {
         background: background,
         flags: flags,
       ),
-      fontWeight:
-          flags & CellFlags.bold != 0 ? FontWeight.bold : FontWeight.normal,
-      fontStyle:
-          flags & CellFlags.italic != 0 ? FontStyle.italic : FontStyle.normal,
+      fontWeight: flags & CellFlags.bold != 0
+          ? FontWeight.bold
+          : FontWeight.normal,
+      fontStyle: flags & CellFlags.italic != 0
+          ? FontStyle.italic
+          : FontStyle.normal,
       decoration: flags & CellFlags.underline != 0
           ? TextDecoration.underline
           : TextDecoration.none,
@@ -451,6 +736,8 @@ class _ScreenPainter extends CustomPainter {
   @override
   bool shouldRepaint(_ScreenPainter oldDelegate) {
     if (oldDelegate.cursorVisible != cursorVisible) return true;
+    if (oldDelegate.selection != selection) return true;
+    if (oldDelegate.firstLine != firstLine) return true;
     if (oldDelegate.cursorX != cursorX || oldDelegate.cursorY != cursorY) {
       return true;
     }
@@ -459,10 +746,7 @@ class _ScreenPainter extends CustomPainter {
         oldDelegate.fontSize != fontSize ||
         oldDelegate.textScaler != textScaler ||
         oldDelegate.fontFamily != fontFamily ||
-        !_sameFallback(
-          oldDelegate.fontFamilyFallback,
-          fontFamilyFallback,
-        ) ||
+        !_sameFallback(oldDelegate.fontFamilyFallback, fontFamilyFallback) ||
         oldDelegate.padding != padding) {
       return true;
     }
@@ -507,12 +791,12 @@ class _ScreenPainter extends CustomPainter {
 /// 将来升级 xterm 时按上面行号逐条核对。
 class TerminalCellColors {
   TerminalCellColors(TerminalTheme theme)
-      : _theme = theme,
-        _palette = List<Color>.generate(
-          256,
-          (i) => _paletteColor(theme, i),
-          growable: false,
-        );
+    : _theme = theme,
+      _palette = List<Color>.generate(
+        256,
+        (i) => _paletteColor(theme, i),
+        growable: false,
+      );
 
   final TerminalTheme _theme;
   final List<Color> _palette;
