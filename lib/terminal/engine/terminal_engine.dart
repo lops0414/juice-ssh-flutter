@@ -127,6 +127,11 @@ class TerminalEngine {
     readyPort.close();
     final controller = StreamController<ScreenPatch>();
     patchPort.listen((Object? message) {
+      // `dispose()` 关掉 controller 之后，isolate 可能还有**最后一帧**在飞：
+      // `StreamController.add` 会在已关闭时报 `Bad state: Cannot add event
+      // after closing`。这不是"丢帧"，帧本来就没人收了；不吞掉的话会变成
+      // 测试里"after the test had completed"的未捕获异常。
+      if (controller.isClosed) return;
       if (message is ScreenPatch) controller.add(message);
     });
     return TerminalEngine._(isolate, commands, controller);

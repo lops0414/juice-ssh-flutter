@@ -20,179 +20,229 @@ import 'package:xterm/xterm.dart';
 /// 行原点取整/背景铺满范围）与宽字符占位，这类偏差看截图看不出来，
 /// 比像素才露馅。
 void main() {
-  for (final scenario in _scenarios) {
-    _runParityTest(scenario);
-  }
-}
+  testWidgets(
+    'TerminalScreenView 与 xterm TerminalView 逐像素一致（noScaling / linear(1.3)）',
+    (tester) async {
+      // 两组参数各跑一次：**同一个** scaler 必须同时喂给 xterm 侧与自绘侧。
+      final ratios = <String, double>{};
+      final errors = <String, Object>{};
+      for (final scaler in _scalers) {
+        final label = _labelOf(scaler);
+        try {
+          ratios[label] = await runParity(tester, scaler, _fontFamily);
+        } catch (error) {
+          // 单组失败（尺寸不一致 / 基准图空 / 断言挂）不打断另一组：
+          // 两组数字都要能打出来，否则没法判断是不是缩放引入的差异。
+          errors[label] = error;
+        }
+      }
 
-/// @brief 一组比对参数：两边必须用**同一个** [TextScaler]。
-///
-/// 为什么要参数化：系统字号 >1 时 xterm 的 `TerminalView` 会跟着放大
-/// （`terminal_view.dart:233`：`widget.textScaler ?? MediaQuery.textScalerOf(context)`），
-/// 自绘侧如果只按 `fontSize` 画就会偏小 —— 这类几何差异只能靠"同一缩放
-/// 值下两边逐像素比"才能锁住。
-class _Scenario {
-  const _Scenario(this.label, this.textScaler);
+      // 两组的百分比一律打出来 —— 即使断言挂了也要看得到数字。
+      for (final scaler in _scalers) {
+        final label = _labelOf(scaler);
+        final ratio = ratios[label];
+        // ignore: avoid_print
+        print(
+          '[汇总] $label：'
+          '${ratio == null ? '<失败>' : '${(ratio * 100).toStringAsFixed(3)}%'}',
+        );
+      }
+      expect(errors.keys, isEmpty, reason: '有参数组没跑完：$errors');
 
-  /// @brief 测试名/日志里用的标签。
-  final String label;
-
-  /// @brief 两边共用的字号缩放。
-  final TextScaler textScaler;
+      // 两个断言：各自都必须 < 1%（**两组的门限相同**，不为 1.3 组放宽）。
+      expect(
+        ratios[_labelOf(TextScaler.noScaling)] ?? 1.0,
+        lessThan(0.01),
+        reason: '[noScaling] 与 xterm 的像素差异占比 ≥ 1%',
+      );
+      expect(
+        ratios[_labelOf(TextScaler.linear(1.3))] ?? 1.0,
+        lessThan(0.01),
+        reason: '[linear(1.3)] 与 xterm 的像素差异占比 ≥ 1%：'
+            '说明自绘侧的单元格宽/行高/基线没有跟着 textScaler 走',
+      );
+    },
+  );
 }
 
 /// @brief 至少覆盖"不缩放"与"系统字号 1.3 倍"两组。
-const _scenarios = <_Scenario>[
-  _Scenario('noScaling', TextScaler.noScaling),
-  _Scenario('linear(1.3)', TextScaler.linear(1.3)),
+///
+/// 为什么必须参数化：系统字号 >1 时 xterm 的 `TerminalView` 会跟着放大
+/// （`terminal_view.dart:233`：`widget.textScaler ?? MediaQuery.textScalerOf(context)`），
+/// 自绘侧如果只按 `fontSize` 画就会偏小 —— 这类几何差异只能靠"同一缩放值下
+/// 两边逐像素比"才能锁住。
+const _scalers = <TextScaler>[
+  TextScaler.noScaling,
+  TextScaler.linear(1.3),
 ];
 
-/// @brief 跑一组参数下的逐像素比对。
-void _runParityTest(_Scenario scenario) {
-  testWidgets(
-    'TerminalScreenView 与 xterm TerminalView 逐像素一致 (${scenario.label})',
-    (tester) async {
-    // 固定画布尺寸（两边完全相同）。
-    const surface = Size(400, 200);
-    final screenKey = GlobalKey();
-    final xtermKey = GlobalKey();
+/// @brief 日志/断言里用的名字（不依赖 `TextScaler.toString()` 的实现细节）。
+String _labelOf(TextScaler scaler) {
+  final factor = scaler.scale(1);
+  return factor == 1.0 ? 'noScaling' : 'linear($factor)';
+}
 
-    // ---------------------------------------------------------------
-    // 基准侧：xterm 的 TerminalView
-    // ---------------------------------------------------------------
-    final xtermTerminal = Terminal(maxLines: 1000, reflowEnabled: false);
+/// @brief 用**同一组**参数把两边各渲染一次，返回不匹配像素占比。
+///
+/// * [tester]：当前测试的 tester。
+/// * [scaler]：两边共用的字号缩放（xterm 走 `TerminalView.textScaler`，
+///   自绘侧走 `TerminalScreenView.textScaler`；已确认 xterm 的构造参数
+///   优先于 `MediaQuery`，见 `terminal_view.dart:233`，所以不必再包一层
+///   `MediaQuery`）。
+/// * [family]：两边共用的字体族。
+///
+/// 返回 `0..1` 的占比；尺寸不一致、基准图是空的这类"比不了"的情况直接
+/// 抛断言失败（返回 0 会把假一致当成通过）。
+Future<double> runParity(
+  WidgetTester tester,
+  TextScaler scaler,
+  String family,
+) async {
+  final label = _labelOf(scaler);
 
-    // 光标画法取决于**焦点**与可见模式：xterm 未聚焦画 1px 描边方块、
-    // 聚焦画实心方块（`painter.dart:88-123`），而 `TerminalScreenView`
-    // 不建模焦点。本测试比对的是字符/颜色/属性，所以两边都关掉光标。
-    xtermTerminal.setCursorVisibleMode(false);
+  // 固定画布尺寸（两边完全相同）。
+  const surface = Size(400, 200);
+  final screenKey = GlobalKey();
+  final xtermKey = GlobalKey();
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Center(
-          child: RepaintBoundary(
-            key: xtermKey,
-            child: SizedBox(
-              width: surface.width,
-              height: surface.height,
-              child: TerminalView(
-                xtermTerminal,
-                theme: _theme(),
-                textStyle: _textStyle(),
-                // 与自绘侧传**同一个** TextScaler（xterm 的构造参数优先于
-                // MediaQuery，见 `terminal_view.dart:233`）。
-                textScaler: scenario.textScaler,
-                readOnly: true,
-                autofocus: false,
-              ),
+  // ---------------------------------------------------------------
+  // 基准侧：xterm 的 TerminalView
+  // ---------------------------------------------------------------
+  final xtermTerminal = Terminal(maxLines: 1000, reflowEnabled: false);
+
+  // 光标画法取决于**焦点**与可见模式：xterm 未聚焦画 1px 描边方块、
+  // 聚焦画实心方块（`painter.dart:88-123`），而 `TerminalScreenView`
+  // 不建模焦点。本测试比对的是字符/颜色/属性，所以两边都关掉光标。
+  xtermTerminal.setCursorVisibleMode(false);
+
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Center(
+        child: RepaintBoundary(
+          key: xtermKey,
+          child: SizedBox(
+            width: surface.width,
+            height: surface.height,
+            child: TerminalView(
+              xtermTerminal,
+              theme: _theme(),
+              textStyle: _textStyle(family),
+              // 与自绘侧传**同一个** TextScaler（xterm 的构造参数优先于
+              // MediaQuery，见 `terminal_view.dart:233`）。
+              textScaler: scaler,
+              readOnly: true,
+              autofocus: false,
             ),
           ),
         ),
       ),
-    );
-    await tester.pumpAndSettle();
+    ),
+  );
+  await tester.pumpAndSettle();
 
-    // 先让 `TerminalView` 自己把 terminal resize 到能装进 400x200 的行列数，
-    // 再写脚本 —— 否则会写进默认的窄缓冲区里被折行。
-    xtermTerminal.write(_script);
-    await tester.pumpAndSettle();
+  // 先让 `TerminalView` 自己把 terminal resize 到能装进 400x200 的行列数，
+  // 再写脚本 —— 否则会写进默认的窄缓冲区里被折行。
+  xtermTerminal.write(_script);
+  await tester.pumpAndSettle();
 
-    final cols = xtermTerminal.viewWidth;
-    final rows = xtermTerminal.viewHeight;
-    expect(cols, greaterThan(0));
-    expect(rows, greaterThan(0));
+  final cols = xtermTerminal.viewWidth;
+  final rows = xtermTerminal.viewHeight;
+  expect(cols, greaterThan(0));
+  expect(rows, greaterThan(0));
 
-    final expected = await _capture(tester, xtermKey);
+  final expected = await _capture(tester, xtermKey);
 
-    // 自检：这张基准图必须**真的**画了字、落了颜色、并且画到了第二行，
-    // 否则"两边都空白"也会被判成一致，测试就变成了空转。
-    var redPixels = 0;
-    var greenPixels = 0;
-    var secondRowPixels = 0;
-    for (var y = 0; y < expected.height; y++) {
-      for (var x = 0; x < expected.width; x++) {
-        final i = (y * expected.width + x) * 4;
-        final r = expected.pixels[i];
-        final g = expected.pixels[i + 1];
-        final b = expected.pixels[i + 2];
-        if (r == _bgRed && g == _bgGreen && b == _bgBlue) continue;
-        if (r > 150 && g < 80 && b < 80) redPixels++;
-        if (g > 110 && r < 110) greenPixels++;
-        // 第 2 行（y 属于 [16.8, 33.6) 那一格里靠内的部分）。
-        if (y >= 20 && y <= 30) secondRowPixels++;
-      }
+  // 自检：这张基准图必须**真的**画了字、落了颜色、并且画到了第二行，
+  // 否则"两边都空白"也会被判成一致，测试就变成了空转。
+  var redPixels = 0;
+  var greenPixels = 0;
+  var secondRowPixels = 0;
+  // 第 2 行的字形落在 `[cellHeight, 2 * cellHeight)` 这一格靠上的部分。
+  // 单元格高度 = 缩放后的字号 × 行高（`painter.dart:62` 用的就是这个字号），
+  // 所以窗口必须按缩放后的高度推 —— 写死 20..30 的话，1.3 组会误判成"第二
+  // 行是空的"。
+  final cellHeight = scaler.scale(_fontSize) * _lineHeight;
+  final secondRowTop = cellHeight + 2;
+  final secondRowBottom = cellHeight * 2 - 2;
+  for (var y = 0; y < expected.height; y++) {
+    for (var x = 0; x < expected.width; x++) {
+      final i = (y * expected.width + x) * 4;
+      final r = expected.pixels[i];
+      final g = expected.pixels[i + 1];
+      final b = expected.pixels[i + 2];
+      if (r == _bgRed && g == _bgGreen && b == _bgBlue) continue;
+      if (r > 150 && g < 80 && b < 80) redPixels++;
+      if (g > 110 && r < 110) greenPixels++;
+      if (y >= secondRowTop && y <= secondRowBottom) secondRowPixels++;
     }
-    expect(redPixels, greaterThan(20), reason: '基准图里没有红色字，脚本没生效');
-    expect(greenPixels, greaterThan(20), reason: '基准图里没有绿色字，脚本没生效');
-    expect(
-      secondRowPixels,
-      greaterThan(20),
-      reason: '基准图第二行是空的，行高/行原点没有被覆盖到',
-    );
+  }
+  expect(redPixels, greaterThan(20), reason: '基准图里没有红色字，脚本没生效');
+  expect(greenPixels, greaterThan(20), reason: '基准图里没有绿色字，脚本没生效');
+  expect(
+    secondRowPixels,
+    greaterThan(20),
+    reason: '基准图第二行是空的，行高/行原点没有被覆盖到',
+  );
 
-    // ---------------------------------------------------------------
-    // 被测侧：Terminal（不起 isolate）+ TerminalScreenController + 自绘 View
-    // ---------------------------------------------------------------
-    final screenTerminal = Terminal(maxLines: 1000, reflowEnabled: false);
-    screenTerminal
-      ..resize(cols, rows)
-      ..write(_script);
+  // ---------------------------------------------------------------
+  // 被测侧：Terminal（不起 isolate）+ TerminalScreenController + 自绘 View
+  // ---------------------------------------------------------------
+  final screenTerminal = Terminal(maxLines: 1000, reflowEnabled: false);
+  screenTerminal
+    ..resize(cols, rows)
+    ..write(_script);
 
-    final controller = TerminalScreenController()..cursorVisible = false;
-    controller.applyPatch(_patchFrom(screenTerminal));
+  final controller = TerminalScreenController()..cursorVisible = false;
+  controller.applyPatch(_patchFrom(screenTerminal));
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Center(
-          child: RepaintBoundary(
-            key: screenKey,
-            child: SizedBox(
-              width: surface.width,
-              height: surface.height,
-              child: TerminalScreenView(
-                controller: controller,
-                theme: _theme(),
-                fontFamily: _fontFamily,
-                fontSize: _fontSize,
-              ),
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Center(
+        child: RepaintBoundary(
+          key: screenKey,
+          child: SizedBox(
+            width: surface.width,
+            height: surface.height,
+            child: TerminalScreenView(
+              controller: controller,
+              theme: _theme(),
+              fontFamily: family,
+              fontFamilyFallback: <String>[family],
+              fontSize: _fontSize,
+              // 与基准侧传**同一个** TextScaler。
+              textScaler: scaler,
             ),
           ),
         ),
       ),
-    );
-    await tester.pumpAndSettle();
+    ),
+  );
+  await tester.pumpAndSettle();
 
-    final actual = await _capture(tester, screenKey);
+  final actual = await _capture(tester, screenKey);
 
-    // 尺寸不一致说明几何已经跑偏，直接 fail 并打印两边尺寸。
-    expect(
-      '${actual.width}x${actual.height}',
-      '${expected.width}x${expected.height}',
-      reason: '两边截图尺寸不一致：'
-          'xterm=${expected.width}x${expected.height} '
-          'screen=${actual.width}x${actual.height}',
-    );
+  // 尺寸不一致说明几何已经跑偏，直接 fail 并打印两边尺寸。
+  expect(
+    '${actual.width}x${actual.height}',
+    '${expected.width}x${expected.height}',
+    reason: '两边截图尺寸不一致：'
+        'xterm=${expected.width}x${expected.height} '
+        'screen=${actual.width}x${actual.height}',
+  );
 
-    final result = _diff(expected, actual);
+  final result = _diff(expected, actual);
+  // ignore: avoid_print
+  print(
+    '[$label] 像素比对：$cols x $rows 单元格，画布 ${expected.width}x'
+    '${expected.height}，不一致 ${result.mismatched} / ${result.total} '
+    '= ${(result.ratio * 100).toStringAsFixed(3)}%',
+  );
+  if (result.first.isNotEmpty) {
     // ignore: avoid_print
-    print(
-      '像素比对：$cols x $rows 单元格，画布 ${expected.width}x'
-      '${expected.height}，不一致 ${result.mismatched} / ${result.total} '
-      '= ${(result.ratio * 100).toStringAsFixed(3)}%',
-    );
-    if (result.first.isNotEmpty) {
-      // ignore: avoid_print
-      print('前 ${result.first.length} 个不一致坐标：${result.first.join(' ')}');
-    }
+    print('[$label] 前 ${result.first.length} 个不一致坐标：${result.first.join(' ')}');
+  }
 
-    expect(
-      result.ratio,
-      lessThan(0.01),
-      reason: '与 xterm 的像素差异占比 '
-          '${(result.ratio * 100).toStringAsFixed(3)}% ≥ 1%，'
-          '前 20 个不一致坐标：${result.first.join(' ')}',
-    );
-  });
+  return result.ratio;
 }
 
 /// @brief 字体族：两边都用系统等宽字体，**不**加载 assets 字体。
@@ -218,14 +268,16 @@ const _script = 'plain '
 
 /// @brief 两边共用的 xterm 文字样式。
 ///
-/// `fontFamilyFallback` 也钉成同一个值：xterm 默认 fallback 表很长
-/// （`terminal_text_style.dart:9-24`），而自绘侧没有 fallback 概念，
-/// 不抹平就会出现"某个字形偷偷换了字体"的假差异。
-TerminalStyle _textStyle() => const TerminalStyle(
+/// `fontFamilyFallback` 也钉成同一个值（`[family]`，自绘侧同步传）：xterm 默认
+/// fallback 表很长（`terminal_text_style.dart:9-24`），不抹平就会出现"某个字形
+/// 偷偷换了字体"的假差异。
+///
+/// 这里**只**给不随 textScaler 变的部分；缩放由两边的 `textScaler` 参数施加。
+TerminalStyle _textStyle(String family) => TerminalStyle(
       fontSize: _fontSize,
       height: _lineHeight,
-      fontFamily: _fontFamily,
-      fontFamilyFallback: [_fontFamily],
+      fontFamily: family,
+      fontFamilyFallback: <String>[family],
     );
 
 /// @brief 主题背景色（`0x002B36`）的三个通道。
