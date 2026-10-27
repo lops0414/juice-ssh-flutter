@@ -554,10 +554,41 @@ class _TerminalPageState extends State<TerminalPage> {
   void _afterLayout(String tag) {
     if (!mounted) return;
     final terminal = _controller.terminal;
+    _diagResize(terminal, tag);
     final trimmed = _trimTrailingBlankLines(terminal);
     _clampTerminalScroll(extraShift: trimmed);
     var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
     if (head.length > 44) head = head.substring(0, 44);
+  }
+
+  /// @brief 诊断（编译期开关 RESIZE_DIAG=true）：记录尺寸、行数与关键内容行号。
+  ///
+  /// 写设备上的文件：/sdcard/Android/data/<包名>/files/resize_diag.log，
+  /// 默认构建完全不执行（不写文件、不渲染）。
+  void _diagResize(Terminal terminal, String tag) {
+    if (!const bool.fromEnvironment('RESIZE_DIAG')) return;
+    final buffer = terminal.buffer;
+    var pwdIdx = -1;
+    var homeIdx = -1;
+    for (var i = 0; i < buffer.lines.length; i++) {
+      final line = buffer.lines[i].getText();
+      if (pwdIdx < 0 && line.contains('pwd')) pwdIdx = i;
+      if (homeIdx < 0 && line.contains('/home/pi')) homeIdx = i;
+    }
+    unawaited(() async {
+      try {
+        final dir = await getExternalStorageDirectory() ??
+            await getApplicationDocumentsDirectory();
+        await File('${dir.path}/resize_diag.log').writeAsString(
+          '${DateTime.now().toIso8601String()} [$tag] '
+          '${terminal.viewWidth}x${terminal.viewHeight} '
+          'lines=${buffer.lines.length} cursorY=${buffer.cursorY} '
+          'pwdIdx=$pwdIdx homeIdx=$homeIdx\n',
+          mode: FileMode.append,
+          flush: true,
+        );
+      } catch (_) {}
+    }());
   }
 
   /// @brief 裁掉缓冲区**末尾的空行**，让长度回到正好一屏；返回裁掉的行数。

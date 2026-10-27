@@ -205,6 +205,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
   late final Terminal terminal = Terminal(
     maxLines: scrollbackLines,
+    // **不重排**：原版终端是 Android Terminal Emulator 的 emulatorview，
+    // `TerminalEmulator.setScreenSize()` 只把每行按新宽度裁/补，**从不重新折行**。
+    // xterm 默认会 reflow（合并被换行的行、再按新宽度重折），旋转时本地网格与
+    // 远端 shell 的重绘对不齐，历史行就被覆盖 —— 用户实测"转回竖屏 pwd 没了"。
+    // 关掉 reflow 后行为与原版一致：内容永不因旋转而丢失。
+    reflowEnabled: false,
     platform: TerminalTargetPlatform.android,
     onOutput: _handleTerminalOutput,
     onResize: _handleTerminalResize,
