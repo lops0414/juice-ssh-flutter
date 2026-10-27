@@ -540,7 +540,27 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
-    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    // **防抖**：旋转动画期间尺寸会连变几十次（真机日志：51x53 → ... → 51x24），
+    // 每次都通知远端 PTY 会让 shell 连续收到几十个 SIGWINCH 并反复重绘提示符，
+    // 提示符（带时间戳）被画到不同行，把上面几行输出覆盖掉 —— 用户看到的就是
+    // "转回竖屏后 pwd 和 /home/pi 不见了"。等尺寸稳定再发一次。
+    _pendingResize = (width, height, pixelWidth, pixelHeight);
+    _resizeDebounce?.cancel();
+    _resizeDebounce = Timer(const Duration(milliseconds: 250), _flushPendingResize);
+  }
+
+  /// @brief 最近一次等待发送给远端 PTY 的尺寸。
+  (int, int, int, int)? _pendingResize;
+  /// @brief 尺寸防抖定时器。
+  Timer? _resizeDebounce;
+
+  /// @brief 把防抖后累积的最后一次尺寸真正发给远端 PTY。
+  void _flushPendingResize() {
+    final pending = _pendingResize;
+    if (pending == null) return;
+    _pendingResize = null;
+    final (w, h, pw, ph) = pending;
+    _session?.resize(w, h, pixelWidth: pw, pixelHeight: ph);
   }
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。

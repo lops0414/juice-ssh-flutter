@@ -554,12 +554,40 @@ class _TerminalPageState extends State<TerminalPage> {
   void _afterLayout(String tag) {
     if (!mounted) return;
     final terminal = _controller.terminal;
+    // 诊断：把 resize 前后的缓冲区状态写到设备上的日志文件（不渲染到屏幕）。
+    unawaited(_logResizeDiag(terminal, '$tag-before'));
     final trimmed = _trimTrailingBlankLines(terminal);
+    unawaited(_logResizeDiag(terminal, '$tag-after'));
     _clampTerminalScroll(extraShift: trimmed);
     var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
     if (head.length > 44) head = head.substring(0, 44);
   }
 
+  /// @brief 诊断：把 resize 前后的缓冲区状态写进设备上的日志文件。
+  ///
+  /// 写文件而不是渲染到屏幕：往终端里写诊断行会触发新的布局，形成
+  /// "疯狂触发"的自激循环（build 3060 实测）。路径：
+  ///   /sdcard/Android/data/<包名>/files/resize_diag.log
+  Future<void> _logResizeDiag(Terminal terminal, String tag) async {
+    // 默认关闭：只有 `--dart-define=RESIZE_DIAG=true` 的构建才会写文件。
+    if (!const bool.fromEnvironment('RESIZE_DIAG')) return;
+    try {
+      final dir = await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+      final file = File('${dir.path}/resize_diag.log');
+      final buffer = terminal.buffer;
+      final all = buffer.getText().replaceAll('\r', '').trimRight();
+      final tail = all.length > 160 ? all.substring(all.length - 160) : all;
+      final line = '${DateTime.now().toIso8601String()} [$tag] '
+          '${terminal.viewWidth}x${terminal.viewHeight} '
+          'lines=${buffer.lines.length} cursorY=${buffer.cursorY} '
+          'alt=${buffer.isAltBuffer} '
+          'tail=【${tail.replaceAll('\n', '⏎')}】\n';
+      await file.writeAsString(line, mode: FileMode.append, flush: true);
+    } catch (_) {
+      // 诊断日志失败不影响功能。
+    }
+  }
   /// @brief 裁掉缓冲区**末尾的空行**，让长度回到正好一屏；返回裁掉的行数。
   ///
   /// xterm 的 `Buffer.resize`（`lib/src/core/buffer/buffer.dart:437-477`）在宽度变化
