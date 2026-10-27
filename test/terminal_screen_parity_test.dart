@@ -72,6 +72,32 @@ void main() {
 
     final expected = await _capture(tester, xtermKey);
 
+    // 自检：这张基准图必须**真的**画了字、落了颜色、并且画到了第二行，
+    // 否则"两边都空白"也会被判成一致，测试就变成了空转。
+    var redPixels = 0;
+    var greenPixels = 0;
+    var secondRowPixels = 0;
+    for (var y = 0; y < expected.height; y++) {
+      for (var x = 0; x < expected.width; x++) {
+        final i = (y * expected.width + x) * 4;
+        final r = expected.pixels[i];
+        final g = expected.pixels[i + 1];
+        final b = expected.pixels[i + 2];
+        if (r == _bgRed && g == _bgGreen && b == _bgBlue) continue;
+        if (r > 150 && g < 80 && b < 80) redPixels++;
+        if (g > 110 && r < 110) greenPixels++;
+        // 第 2 行（y 属于 [16.8, 33.6) 那一格里靠内的部分）。
+        if (y >= 20 && y <= 30) secondRowPixels++;
+      }
+    }
+    expect(redPixels, greaterThan(20), reason: '基准图里没有红色字，脚本没生效');
+    expect(greenPixels, greaterThan(20), reason: '基准图里没有绿色字，脚本没生效');
+    expect(
+      secondRowPixels,
+      greaterThan(20),
+      reason: '基准图第二行是空的，行高/行原点没有被覆盖到',
+    );
+
     // ---------------------------------------------------------------
     // 被测侧：Terminal（不起 isolate）+ TerminalScreenController + 自绘 View
     // ---------------------------------------------------------------
@@ -156,7 +182,7 @@ const _script = 'plain '
     '\x1b[7minverse\x1b[0m '
     '中'
     '\r\n'
-    'second row \x1b[4munderline\x1b[0m 中';
+    'second \x1b[7minv\x1b[0m \x1b[4munderline\x1b[0m 中';
 
 /// @brief 两边共用的 xterm 文字样式。
 ///
@@ -169,6 +195,14 @@ TerminalStyle _textStyle() => const TerminalStyle(
       fontFamily: _fontFamily,
       fontFamilyFallback: [_fontFamily],
     );
+
+/// @brief 主题背景色（`0x002B36`）的三个通道。
+///
+/// 单独写出来是给"基准图非空"自检用的：直接比 `Color` 通道要跟着 Flutter 的
+/// `Color` API 变（`.red` → `.r`），这里只认 RGB 三个整数。
+const _bgRed = 0x00;
+const _bgGreen = 0x2B;
+const _bgBlue = 0x36;
 
 /// @brief 两边共用的配色（前景/背景/ANSI 8 色都有区分度）。
 TerminalTheme _theme() => const TerminalTheme(
