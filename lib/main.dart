@@ -6,10 +6,27 @@ import 'app/app.dart';
 import 'app/app_resources.dart';
 import 'app/i18n.dart';
 import 'app/juice_colors.dart';
+import 'app/juice_theme.dart';
 import 'app/settings_controller.dart';
 import 'app/system_ui.dart';
 import 'data/juice_database.dart';
 import 'debug/diag_probe.dart';
+import 'terminal/engine/terminal_engine_demo_page.dart';
+
+/// @brief 编译期开关：直接启动到「新终端引擎」demo 页。
+///
+/// 用途只有一个：在模拟器/真机上取键盘链路的实测证据（`dumpsys input_method`
+/// 里的 `mInputShown` / `mIsInputViewShown`）。设置页入口在模拟器上要用手点，
+/// 而 Flutter 界面在 AVD 上盲点不可靠（`adb shell input tap` 后还是原页面），
+/// 所以留一条**不需要任何点击**的直达通路：
+///
+/// ```
+/// flutter build apk --release --dart-define=DEMO_START=true
+/// ```
+///
+/// 默认 `false`：不带 `--dart-define` 的正式包走的还是原来的
+/// `JuiceBootstrap → JuiceApp → MainScreen` 完整启动链，本开关不产生任何影响。
+const bool demoStart = bool.fromEnvironment('DEMO_START', defaultValue: false);
 
 /// @brief 应用入口。
 ///
@@ -19,6 +36,10 @@ import 'debug/diag_probe.dart';
 /// 以前这些步骤全部串行等在 `runApp` 之前，用户就要对着启动图多等这一整段。
 /// 现在立刻出首帧（纯白，与原生 `launch_background` 同色，切换看不出跳变），
 /// 初始化完成后再切到真正的应用。
+///
+/// 初始化链本身在 `demoStart` 下也照跑（demo 页要读 `terminal:theme` 配色，
+/// 那需要已载入的 [SettingsController]）；只是初始化完成后挂的根 widget 从
+/// `JuiceApp` 换成 [_DemoShell]，直接落在 demo 页上。
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // 原版首页顶部是整片 `#F0D235`（状态栏与标题栏同色、连成一片）。Android 主题里
@@ -103,11 +124,43 @@ class _JuiceBootstrapState extends State<JuiceBootstrap> {
       // 与 `launch_background.xml` 的 `@android:color/white` 同色。
       return const ColoredBox(color: Color(0xFFFFFFFF));
     }
+    // `--dart-define=DEMO_START=true` 的构建：初始化完成后直接进 demo 页。
+    // demo 页**不走** `JuiceApp`，所以应用锁（`PinLockScreen`）不会压上来，
+    // `adb shell am start` 之后屏幕上就只有键盘链路本身，没有别的干扰。
+    if (demoStart) {
+      return _DemoShell(settings: settings);
+    }
     return JuiceApp(
       database: database,
       settings: settings,
       resources: resources,
       strings: strings,
+    );
+  }
+}
+
+/// @brief `demoStart` 构建的根 widget：给 demo 页套一层主题壳。
+///
+/// demo 页只需要两样东西：`MaterialApp`（`Scaffold` / `AppBar` / `SnackBar`）与
+/// 已初始化的 [SettingsController]（读 `terminal:theme` 配色索引；它自身还有
+/// `StateError` 兜底退回索引 2）。所以这里只注入主题，不注入数据库/资源/文案。
+class _DemoShell extends StatelessWidget {
+  /// @brief 构造。
+  const _DemoShell({required this.settings});
+
+  /// @brief 已载入的应用设置（只用到 `themeMode`）。
+  final SettingsController settings;
+
+  /// @brief 主题跟随 `theme:dark` 设置，与 `JuiceApp` 保持同一套。
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'JuiceSSH demo',
+      debugShowCheckedModeBanner: false,
+      theme: JuiceTheme.light,
+      darkTheme: JuiceTheme.dark,
+      themeMode: settings.themeMode.themeMode,
+      home: const TerminalEngineDemoPage(),
     );
   }
 }
