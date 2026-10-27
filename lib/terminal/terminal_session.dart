@@ -538,6 +538,10 @@ class TerminalSessionController extends ChangeNotifier {
     int pixelWidth,
     int pixelHeight,
   ) {
+    // 旋转过程中 xterm 会先收到 0×0 / 极端尺寸（布局中间态）。把这种尺寸
+    // resize 给远端 PTY，shell 会按 0 列排版，之后的回显全部错乱 —— 用户看到的
+    // "吞文本"很可能就是它。这里直接丢弃退化尺寸，等稳定尺寸来了再同步。
+    if (width <= 0 || height <= 0) return;
     _columns = width;
     _rows = height;
     _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);

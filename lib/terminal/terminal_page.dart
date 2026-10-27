@@ -84,7 +84,7 @@ class TerminalPage extends StatefulWidget {
 }
 
 /// @brief 终端页的 State：持有会话控制器、手势识别与复制/键盘等交互状态。
-class _TerminalPageState extends State<TerminalPage> {
+class _TerminalPageState extends State<TerminalPage> with WidgetsBindingObserver {
   /// @brief 当前连接对应的会话控制器（由 `SessionHost` 持有）。
   late final TerminalSessionController _controller;
 
@@ -212,6 +212,8 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
+    // 旋转/分屏都要重钉输入焦点，见 didChangeMetrics。
+    WidgetsBinding.instance.addObserver(this);
     _showTutorial = !SettingsController.instance.terminalTutorialSeen;
     // 会话归 SessionHost 所有，页面只**附着**。已经有活动会话时直接接上
     // （原版从通知栏回到终端也是这个语义），不再重复建连。
@@ -353,6 +355,25 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   @override
+    /// @brief 屏幕尺寸变化（旋转、分屏、窗口缩放）。
+  ///
+  /// 旋转本身不会动终端缓冲区（纯逻辑测试已验证 reflow 不丢字符），但它会把
+  /// 输入法关掉、隐藏输入框可能一起丢焦点 —— 之后敲的字全部进不了终端，表现就是
+  /// "终端吞文本"（用户实测：转回竖屏后输入 `pwd` 一个字都看不到）。这里等这一帧
+  /// 布局结束，如果键盘本来就是开着的，就把焦点钉回输入框。
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (!_popupKeyboardVisible) return;
+      if (!_terminalFocus.hasFocus) {
+        _terminalFocus.requestFocus();
+      }
+    });
+  }
+  @override
   void dispose() {
     WakelockPlus.disable();
     // 只「脱离」，不销毁会话 —— 会话由 SessionHost 持有。
@@ -363,6 +384,7 @@ class _TerminalPageState extends State<TerminalPage> {
     _controller.onPasswordPrompt = null;
     _controller.onBell = null;
     HardwareKeys.handleVolumeKey(null);
+    WidgetsBinding.instance.removeObserver(this);
     HardwareKeys.setVolumeKeysActive(false);
     _terminalController.dispose();
     _terminalFocus.dispose();
@@ -584,9 +606,13 @@ class _TerminalPageState extends State<TerminalPage> {
     // 根因在 `Buffer.resize`（buffer.dart:437-477）的**缩容**分支：游标高于新高度时
     // 它先 `_cursorY--` 而不是 `lines.pop()`，行数缩不到位 —— 而 `_cursorY` 的 clamp
     // 发生在**之后**，救不回行数。备用屏里的多余行是上一尺寸的残留，直接全裁掉。
+    // 光标所在行及以下一律不动：xterm 的 `cursorY` 不会随 `lines.pop()` 回退，
+    // 把光标行裁掉之后它会指向缓冲区外面，之后的回显就"被吞"（用户实测：
+    // 旋转屏幕回来输入 `pwd` 看不到字）。
+    final minLines = buffer.cursorY + 1;
     if (buffer.isAltBuffer) {
       var popped = 0;
-      while (buffer.lines.length > viewHeight) {
+      while (buffer.lines.length > viewHeight && buffer.lines.length > minLines) {
         buffer.lines.pop();
         popped++;
       }
@@ -594,7 +620,9 @@ class _TerminalPageState extends State<TerminalPage> {
     }
 
     var removable = 0;
-    for (var y = buffer.lines.length - 1; y >= viewHeight; y--) {
+    for (var y = buffer.lines.length - 1;
+        y >= viewHeight && buffer.lines.length - removable > minLines;
+        y--) {
       if (buffer.lines[y].getText().trim().isNotEmpty) break;
       removable++;
     }
