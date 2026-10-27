@@ -100,7 +100,9 @@ class TerminalScreenView extends StatelessWidget {
     required this.controller,
     required this.theme,
     this.fontFamily = 'monospace',
+    this.fontFamilyFallback,
     this.fontSize = 14,
+    this.textScaler = TextScaler.noScaling,
     this.padding = EdgeInsets.zero,
   });
 
@@ -113,8 +115,30 @@ class TerminalScreenView extends StatelessWidget {
   /// @brief 字体族。
   final String fontFamily;
 
-  /// @brief 字号。
+  /// @brief 字体 fallback 表（缺字时的回退顺序）。
+  ///
+  /// 与 xterm `TerminalStyle.fontFamilyFallback` 同义（`terminal_text_style.dart:52`），
+  /// null 表示交给 Flutter 自己的默认 fallback 解析。
+  final List<String>? fontFamilyFallback;
+
+  /// @brief **未缩放**字号。
+  ///
+  /// 真正落到 `TextStyle` 上的是 `textScaler.scale(fontSize)`，见
+  /// [_ScreenPainter.scaledFontSize]。
   final double fontSize;
+
+  /// @brief 系统字号缩放。
+  ///
+  /// 与 xterm `TerminalView.textScaler` 完全同义（`terminal_view.dart:31-65`）：
+  /// 那个参数缺省时 `TerminalView` 用 `MediaQuery.textScalerOf(context)`
+  /// （`terminal_view.dart:233`），再一路传给 painter
+  /// （`render.dart:101-103` → `painter.dart:38-42`）。这里也做成可覆盖的
+  /// 构造参数（默认不缩放），调用方想跟系统走就显式传
+  /// `MediaQuery.textScalerOf(context)`。
+  ///
+  /// 为什么必须建模：真机系统字号 >1 时 xterm 会跟着放大，自绘侧不放大就会
+  /// 偏小 —— 这不是"配色/字体风格"差异，是**几何**差异。
+  final TextScaler textScaler;
 
   /// @brief 外边距。
   final EdgeInsets padding;
@@ -134,7 +158,9 @@ class TerminalScreenView extends StatelessWidget {
             cursorVisible: controller.cursorVisible,
             theme: theme,
             fontFamily: fontFamily,
+            fontFamilyFallback: fontFamilyFallback,
             fontSize: fontSize,
+            textScaler: textScaler,
             padding: padding,
           ),
           child: const SizedBox.expand(),
@@ -154,7 +180,9 @@ class _ScreenPainter extends CustomPainter {
     required this.cursorVisible,
     required this.theme,
     required this.fontFamily,
+    required this.fontFamilyFallback,
     required this.fontSize,
+    required this.textScaler,
     required this.padding,
   }) : colors = TerminalCellColors(theme);
 
@@ -166,15 +194,31 @@ class _ScreenPainter extends CustomPainter {
   final bool cursorVisible;
   final TerminalTheme theme;
   final String fontFamily;
+  final List<String>? fontFamilyFallback;
   final double fontSize;
+  final TextScaler textScaler;
   final EdgeInsets padding;
 
   /// @brief 裸颜色值的解析器（规则与 xterm 的 painter 一致）。
   final TerminalCellColors colors;
 
+  /// @brief 实际落到 `TextStyle` 上的字号 = `textScaler.scale(fontSize)`。
+  ///
+  /// 照 xterm 的做法（**不是**自己发明）：xterm 的单元格度量与所有文字绘制
+  /// 都先把 `TerminalStyle.fontSize` 交给 `TextStyle.getTextStyle(textScaler:)`，
+  /// 那个方法里第一件事就是 `fontSize: textScaler.scale(size)`
+  /// （`packages/flutter/lib/src/painting/text_style.dart:1346-1363`），
+  /// 调用点见 `ui/char_metrics.dart:11` 与 `ui/painter.dart:62`。
+  ///
+  /// 因为单元格宽度/行高都是拿这个字号**量**出来的
+  /// （见 [paint] 里的探针），缩放会一并带出单元格宽、行高与基线 ——
+  /// 这正是系统字号 >1 时自绘侧原来缺的那一截。
+  double get scaledFontSize => textScaler.scale(fontSize);
+
   TextStyle get _style => TextStyle(
         fontFamily: fontFamily,
-        fontSize: fontSize,
+        fontFamilyFallback: fontFamilyFallback,
+        fontSize: scaledFontSize,
         color: theme.foreground,
         height: 1.2,
       );
@@ -360,7 +404,8 @@ class _ScreenPainter extends CustomPainter {
     if (text.isEmpty) return;
     final style = TextStyle(
       fontFamily: fontFamily,
-      fontSize: fontSize,
+      fontFamilyFallback: fontFamilyFallback,
+      fontSize: scaledFontSize,
       height: 1.2,
       color: colors.foregroundOf(
         foreground: foreground,
@@ -412,7 +457,12 @@ class _ScreenPainter extends CustomPainter {
     if (oldDelegate.cols != cols) return true;
     if (oldDelegate.theme != theme ||
         oldDelegate.fontSize != fontSize ||
+        oldDelegate.textScaler != textScaler ||
         oldDelegate.fontFamily != fontFamily ||
+        !_sameFallback(
+          oldDelegate.fontFamilyFallback,
+          fontFamilyFallback,
+        ) ||
         oldDelegate.padding != padding) {
       return true;
     }
@@ -426,6 +476,18 @@ class _ScreenPainter extends CustomPainter {
       if (!identical(oldDelegate.cellRows[i], cellRows[i])) return true;
     }
     return false;
+  }
+
+  /// @brief 两张 fallback 表是否逐项相同（null 与空表视为不同，语义上后者会
+  /// 真的清空回退链）。
+  static bool _sameFallback(List<String>? a, List<String>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 }
 
