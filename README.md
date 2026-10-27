@@ -57,7 +57,7 @@ data/（数据层）
 | `test/` | 单元/组件测试（钉住逆向常量与渲染规格） | `test/terminal_data_test.dart`、`test/terminal_surface_test.dart`、`test/terminal_theme_test.dart`、`test/juice_alert_dialog_test.dart`、`test/ssh_connect_probe_test.dart` |
 | `integration_test/` | 应用进程内驱动 UI 的端到端载体 | `app_smoke_test.dart`、`screens_sweep_test.dart`、`port_forward_test.dart`、`scroll_regression_test.dart` |
 | `tools/` | 反编译抽取与比对脚本、测试夹具 | `extract_from_apk.py`、`compare_dumps.py`、`_text_bands.py`、`_sample_colors.py`、`check_schema.py`、`check_i18n_keys.py`、`_sshd.py`、`_sshd_asyncssh.py` |
-| `docs/` | 规格与逐轮实现笔记 | `docs/IMPLEMENTATION-NOTES.md`（346+ 轮）、`docs/ui-spec.md`、`docs/terminal-behaviour-spec.md`、`docs/original-schema.sql`、`docs/WHEEL-FORWARDING-VERIFICATION.md` |
+| `docs/` | 规格与逐轮实现笔记 | `docs/IMPLEMENTATION-NOTES.md`（346+ 轮）、`docs/ui-spec.md`、`docs/terminal-behaviour-spec.md`、`docs/original-schema.sql`、`docs/WHEEL-FORWARDING-VERIFICATION.md`、`docs/terminal-rotation-pitfalls.md`（旋转丢内容的事故档案与排查红线） |
 | `dist/` | 已产出的安装包（**被 `.gitignore` 忽略，不进 git**，由本地构建或 CI 生成） | `dist/release/`（arm64-v8a / armeabi-v7a / x86_64 / 通用）、`dist/debug/` |
 | `reference/` | 原版 APK（**被 `.gitignore` 忽略，不进 git**，需自备） | `reference/JuiceSSH.apk` |
 

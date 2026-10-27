@@ -4,6 +4,9 @@ Source of every claim: the apktool 3.0.3 decode of `com.sonelli.juicessh` 3.2.2 
 located at `D:\dev\_apk\juicessh`. Paths below are relative to that directory. Line numbers are
 1-based positions in the decoded `.smali` / `.xml` files.
 
+旋转 / 尺寸变化导致的「内容丢失」事故、根因与排查红线，见
+[terminal-rotation-pitfalls.md](terminal-rotation-pitfalls.md)。
+
 Conventions used in this document:
 
 * `\e` = the single byte `0x1B` (ESC), `\r` = `0x0D`, `\t` = `0x09`.
