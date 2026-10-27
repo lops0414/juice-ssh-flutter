@@ -123,11 +123,11 @@ class TerminalSessionController extends ChangeNotifier {
     // 只多一次常量判断）。
     onWrite: (text) {
       if (!DiagProbe.enabled) {
-        terminal.write(text);
+        _queueWrite(text);
         return;
       }
       final watch = Stopwatch()..start();
-      terminal.write(text);
+      _queueWrite(text);
       watch.stop();
       DiagProbe.logFlush(text.length, watch.elapsed);
     },
@@ -501,6 +501,31 @@ class TerminalSessionController extends ChangeNotifier {
   /// 这套应答，丢掉反而更接近 1:1。
   static final RegExp _deviceAttributesAnswer =
       RegExp(r'^\x1b\[[>?][0-9;]*c$');
+
+  /// @brief 待写入终端的远端输出缓冲。
+  ///
+  /// `tree` / `yes` 这类命令会以极高的频率产生小块输出，逐块 `terminal.write` 会把
+  /// UI 线程占满，返回手势/按键都要排队 —— 用户实测"back 不能立刻退出终端"。
+  /// 这里把同一轮事件循环内的输出合并成一次写入，交互永远是优先的。
+  final StringBuffer _pendingOutput = StringBuffer();
+  bool _flushScheduled = false;
+
+  /// @brief 把一段远端输出排进缓冲，下一轮事件循环统一写入。
+  void _queueWrite(String text) {
+    _pendingOutput.write(text);
+    if (_flushScheduled) return;
+    _flushScheduled = true;
+    Timer.run(_flushPendingOutput);
+  }
+
+  /// @brief 真正把缓冲一次性写进终端。
+  void _flushPendingOutput() {
+    _flushScheduled = false;
+    final buffered = _pendingOutput.toString();
+    _pendingOutput.clear();
+    if (buffered.isEmpty) return;
+    terminal.write(buffered);
+  }
 
   /// @brief 终端要往远端发送数据。
   void _handleTerminalOutput(String data) {
