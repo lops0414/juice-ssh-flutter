@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../debug/input_diag.dart';
+
 /// @brief 隐藏的文本输入接入口：自己持有 `TextInputConnection` 来顶出软键盘。
 ///
 /// 这是**真实终端页（`terminal_page.dart` 的新引擎路径）与 demo 页共用**的输入层，
@@ -157,6 +159,7 @@ class TerminalInputReceiverState extends State<TerminalInputReceiver>
       // 已建连：只要求显示，并补一次几何信息。
       _pushEditableRect();
       existing.show();
+      InputDiag.log('ime_show', <String, Object?>{'attached': 1});
       return;
     }
     final connection = TextInput.attach(
@@ -170,6 +173,9 @@ class TerminalInputReceiverState extends State<TerminalInputReceiver>
       ),
     );
     _connection = connection;
+    InputDiag.log('ime_attach', <String, Object?>{
+      'focus': widget.focusNode.hasFocus ? 1 : 0,
+    });
     // 顺序与 xterm 的 `CustomTextEdit._openInputConnection` 一致：
     // 先 show()，再补编辑状态与几何（两条消息都在同一条通道上按序送达）。
     connection.show();
@@ -206,6 +212,12 @@ class TerminalInputReceiverState extends State<TerminalInputReceiver>
   /// @brief 按键事件：组词过程中不抢键（交给输入法），否则交回页面。
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
     if (!_value.composing.isCollapsed) {
+      // 埋点：组词状态下硬件键被吞掉。若日志里这条一直出现、后面又没有
+      // `input`/`send`，就是"打字完全没反馈"的直接证据。
+      InputDiag.log('key_swallowed', <String, Object?>{
+        'key': event.logicalKey.keyLabel,
+        'composing': _value.composing,
+      });
       return KeyEventResult.skipRemainingHandlers;
     }
     return widget.onKeyEvent(node, event);
@@ -239,19 +251,39 @@ class TerminalInputReceiverState extends State<TerminalInputReceiver>
   void updateEditingValue(TextEditingValue value) {
     _value = value;
     // 组词中（拼音还没选字）：先不往引擎送，等提交。
-    if (!value.composing.isCollapsed) return;
+    if (!value.composing.isCollapsed) {
+      InputDiag.inputDrop('composing', <String, Object?>{
+        'len': value.text.length,
+        'codes': InputDiag.codeList(value.text),
+        'composing': value.composing.toString(),
+      });
+      return;
+    }
 
     final text = value.text;
     if (text.length < _sentinel.text.length) {
+      // 删除也算"按键进入接收器"：记 DEL 的字符码，和插入同一列口径。
+      InputDiag.inputIn('ime-del', '\x7f');
       widget.onDelete();
     } else if (text.length > _sentinel.text.length) {
       final inserted = text.substring(_sentinel.text.length);
-      if (inserted.isNotEmpty) widget.onInsert(inserted);
+      if (inserted.isNotEmpty) {
+        InputDiag.inputIn('ime', inserted);
+        widget.onInsert(inserted);
+      }
+    } else if (text != _sentinel.text) {
+      // 长度与哨兵相同、内容却不同：老的"只比长度"逻辑会**静默丢掉**这个字符。
+      // 先只记录、不改行为 —— 日志里 `why=same-length` 反复出现才说明这是真凶。
+      InputDiag.inputDrop('same-length', <String, Object?>{
+        'len': text.length,
+        'codes': InputDiag.codeList(text),
+      });
     }
     // 输入法是"整段回填"的：送完立刻把哨兵写回去，下一段还能按长度差判断。
     if (text != _sentinel.text) {
       _value = _sentinel;
       _connection?.setEditingState(_sentinel);
+      InputDiag.log('ime_reset', <String, Object?>{'len': text.length});
     }
   }
 

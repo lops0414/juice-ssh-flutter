@@ -11,6 +11,7 @@ import 'app/settings_controller.dart';
 import 'app/system_ui.dart';
 import 'data/juice_database.dart';
 import 'debug/diag_probe.dart';
+import 'debug/input_diag.dart';
 import 'terminal/engine/terminal_engine_demo_page.dart';
 
 /// @brief 编译期开关：直接启动到「新终端引擎」demo 页。
@@ -46,6 +47,11 @@ Future<void> main() async {
   // `android:statusBarColor` 取的是更暗的 `colorPrimaryDark(#D5BA31)`，所以这里
   // 在首帧之前显式覆盖一次，冷启动就是沉浸的。
   unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.homeStatusBar));
+
+  // 输入/回显/补丁/返回键埋点：只有 `--dart-define=INPUT_DIAG=true` 才生效。
+  // 提前打开日志文件（只写文件，绝不写进终端画面），用户还没连接也能确认
+  // `/sdcard/Android/data/<pkg>/files/input_diag.log` 已经建好。
+  unawaited(InputDiag.init());
 
   runApp(const JuiceBootstrap());
 }

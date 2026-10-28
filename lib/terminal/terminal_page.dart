@@ -16,6 +16,7 @@ import '../app/system_ui.dart';
 import '../data/juice_database.dart';
 import '../data/models.dart';
 import '../debug/diag_probe.dart';
+import '../debug/input_diag.dart';
 import '../ssh/ssh_service.dart';
 import '../widgets/juice_alert_dialog.dart';
 import '../widgets/keep_alive_dialog.dart';
@@ -1035,7 +1036,10 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 取消 —— 什么都不做。
   Future<void> _handleBackPressed() async {
     final s = context.s;
-    final choice = await showDialog<String>(
+    // 埋点：`back enter` → `dialog_call` 只隔一个同步调用，两者之差就是
+    // "返回键事件被 UI 线程排队了多久"（洪峰期这里会明显变大）。
+    InputDiag.back('dialog_call');
+    final pending = showDialog<String>(
       context: context,
       barrierColor: JuiceDialogColors.barrier,
       builder: (dialogContext) => JuiceAlertDialog(
@@ -1062,6 +1066,16 @@ class _TerminalPageState extends State<TerminalPage> {
       ),
     );
 
+    // 埋点：对话框路由已 push（与上面在同一帧内执行）。
+    InputDiag.back('dialog_pushed');
+    // 埋点：对话框首帧画完 —— 这才是验收指标"按返回 ≤ 50ms 看到确认框"的终点。
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => InputDiag.back('dialog_first_frame'),
+    );
+    // **先弹框、再等结果**：这里只 await 用户点按钮，不 await 任何会话关闭 /
+    // 清理 —— 用户选「取消」时什么都不做，也就不会被清理拖慢。
+    final choice = await pending;
+
     if (!mounted || choice == null || choice == 'cancel') return;
     if (choice == 'no') {
       // 原版 `BackgroundPrompt`：选「否」= 不保持后台 = 断连并回收会话。
@@ -1086,6 +1100,8 @@ class _TerminalPageState extends State<TerminalPage> {
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
+        // 埋点：返回键进入本页的时刻（最早的可用时间点）。
+        InputDiag.back('enter');
         _handleBackPressed();
       },
       child: Scaffold(
@@ -1729,6 +1745,15 @@ class _TerminalPageState extends State<TerminalPage> {
 
   // ------------------------------------------- 新终端引擎（M3c） --
 
+  /// @brief 新路径的输入出口：记一条 `send` 埋点后立刻发往 SSH。
+  ///
+  /// 纯同步：不 await、不排队、不经过引擎 —— 因此 `input` → `send` 的差值
+  /// 就是**按键在 UI 线程里被排队的时长**，输入延迟的真凶只能出现在这段里。
+  void _sendInput(String text, String source) {
+    InputDiag.inputOut(source, text);
+    _controller.sendText(text);
+  }
+
   /// @brief 新路径的硬件键/外接键盘：翻成转义序列直发 SSH（与旧路径一致）。
   KeyEventResult _onEngineKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
@@ -1736,7 +1761,7 @@ class _TerminalPageState extends State<TerminalPage> {
     }
     final String? bytes = escapeForLogicalKey(event.logicalKey);
     if (bytes == null || bytes.isEmpty) return KeyEventResult.ignored;
-    _controller.sendText(bytes);
+    _sendInput(bytes, 'key');
     return KeyEventResult.handled;
   }
 
@@ -1774,10 +1799,11 @@ class _TerminalPageState extends State<TerminalPage> {
       key: _engineInputKey,
       focusNode: _engineInputFocus,
       tapToFocus: true,
-      onInsert: (String text) => _controller.sendText(text.replaceAll('\n', '\r')),
-      onDelete: () => _controller.sendText('\x7f'),
+      onInsert: (String text) =>
+          _sendInput(text.replaceAll('\n', '\r'), 'ime'),
+      onDelete: () => _sendInput('\x7f', 'ime-del'),
       onAction: (TextInputAction action) {
-        if (action == TextInputAction.done) _controller.sendText('\r');
+        if (action == TextInputAction.done) _sendInput('\r', 'ime-enter');
       },
       onKeyEvent: _onEngineKeyEvent,
       child: Listener(
