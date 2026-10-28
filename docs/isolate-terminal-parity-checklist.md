@@ -111,3 +111,18 @@
 1. 引擎侧回调通道（解 5.1–5.4 + 4.6）：补丁里带 `title`/`bell`/`mouseMode`/`altScreen`，并让整段会话文本从引擎取。
 2. 新路径 AVD 复核：真实终端页的 Tab（`input keyevent 61` → diag 出现码位 9）、旋转不丢、滚动惯性。
 3. Ctrl 组合键与中文 IME 组合态补测试。
+
+---
+
+## 9. 本轮补齐（4.6 / 5.1 / 5.2 / 5.3 / 5.4）
+
+| # | 行为 | 新状态 | 证据 |
+|---|---|---|---|
+| 4.6 | 整段会话复制 | ✅ | 引擎侧 `TerminalEngine.wholeSessionText()`（`_SessionTextRequest` → `EngineTextResponse`，带 requestId，不进每帧补丁）；`terminal_page.dart` `_wholeSession` 改走 `controller.wholeSessionText()`；`test/terminal/engine_events_test.dart`「整段文本请求」 |
+| 5.1 | `title`（OSC 0/2） | ✅ | 引擎 isolate 里 `terminal.onTitleChange` → `EngineEvent.kindTitle`（值变化才发）→ `_handleTitleChange`（与老路径同一消费点）；单测「title / mouseMode / 备用屏」 |
+| 5.2 | `bell` | ✅ | 引擎 `terminal.onBell` → `EngineEvent.kindBell` → `_handleBell`（震动/通知/忽略的既有分派不变）；单测同上 + demo 页诊断条 `bell=N` |
+| 5.3 | `mouseMode` | ✅ | `EngineEvent.kindMouseMode`（含初值、去重）→ `TerminalSessionController.mouseMode`；页面滚轮转发与拖动判据改用 `_controller.mouseMode`（老路径仍读旧 `Terminal`） |
+| 5.4 | `interactiveProgram` | ✅ | `EngineEvent.kindInteractiveProgram`（备用屏事实，含初值）→ 同一个 `interactiveProgram` 通知器；老路径的正则启发式在引擎运行时让位 |
+
+AVD 证据（build 3098，`NEW_TERMINAL=true DEMO_START=true`）：demo 页顶部诊断条
+`title=/bell=/mouse=/alt=` 在灌入 `ESC]0;MYTITLE BEL`、`BEL`、`ESC[?1000h` 后的变化，见 `.research/events3098_*.png`。

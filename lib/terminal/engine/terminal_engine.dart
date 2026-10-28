@@ -87,6 +87,79 @@ class ScreenPatch {
   final int emitMicros;
 }
 
+/// @brief 引擎 → UI 的会话事件（与 [ScreenPatch] 走同一个端口）。
+///
+/// 老终端把 `onTitleChange` / `onBell` 直接挂在 xterm `Terminal` 上；新路径的远端
+/// 输出只进引擎 isolate，回调也就只在 isolate 里触发 —— 没有这条通道，页面永远
+/// 拿不到标题 / 响铃 / 鼠标上报模式 / 备用屏状态（清单 5.1–5.4）。
+///
+/// **只在值变化时发**（`bell` 例外：每次 `\a` 都是一次要通知的"发生"）：
+/// `tree` 这类洪峰里 OSC 标题会被反复重设，逐次发会把 UI 侧的通知刷爆。
+class EngineEvent {
+  /// @brief 构造。
+  const EngineEvent({
+    required this.kind,
+    this.text = '',
+    this.mouseMode = MouseMode.none,
+    this.interactive = false,
+  });
+
+  /// @brief 远端改标题（OSC 0 / OSC 2）。
+  static const String kindTitle = 'title';
+
+  /// @brief 响铃（`BEL`，0x07）。
+  static const String kindBell = 'bell';
+
+  /// @brief 鼠标上报模式变化（DECSET 1000/1002/1003 …）。
+  static const String kindMouseMode = 'mouseMode';
+
+  /// @brief 备用屏（交互式程序）进出。
+  static const String kindInteractiveProgram = 'interactiveProgram';
+
+  /// @brief 事件种类（上面四个常量之一）。
+  final String kind;
+
+  /// @brief `title` 事件携带的新标题。
+  final String text;
+
+  /// @brief `mouseMode` 事件的当前模式。
+  final MouseMode mouseMode;
+
+  /// @brief `interactiveProgram` 事件：是否进了备用屏。
+  final bool interactive;
+
+  @override
+  String toString() =>
+      'EngineEvent($kind, text=$text, mouse=${mouseMode.name}, '
+      'interactive=$interactive)';
+}
+
+/// @brief 「整段 scrollback 文本」响应，配对 [TerminalEngine.wholeSessionText]。
+///
+/// 为什么不塞进每帧 [ScreenPatch]：10000 行的整段文本会让补丁体积放大几个量级，
+/// 而它只有"复制整段会话 / 存 transcript / 分享"时才需要一次。
+class EngineTextResponse {
+  /// @brief 构造。
+  const EngineTextResponse({required this.requestId, required this.text});
+
+  /// @brief 请求号（UI 侧靠它把响应配回那个 Future）。
+  final int requestId;
+
+  /// @brief 整段文本（缓冲区全量，含可见窗口）。
+  final String text;
+}
+
+/// @brief 「取整段 scrollback」请求（带 requestId，响应是 [EngineTextResponse]）。
+///
+/// 单独一个类而不是往 `_EngineCommand` 加字段：那条命令的五个构造器全是 const，
+/// 多一个字段就要全动一遍，风险大于收益。
+class _SessionTextRequest {
+  const _SessionTextRequest(this.requestId);
+
+  /// @brief 请求号（由 UI 侧单调递增分配）。
+  final int requestId;
+}
+
 /// @brief 引擎侧命令。
 class _EngineCommand {
   const _EngineCommand.write(this.text)
@@ -154,14 +227,55 @@ class _EngineCommand {
 ///
 /// 设计见 `docs/isolate-terminal-design.md`。
 class TerminalEngine {
-  TerminalEngine._(this._isolate, this._commands, this._patches);
+  TerminalEngine._(
+    this._isolate,
+    this._commands,
+    this._patches,
+    this._events,
+    this._pendingText,
+  );
 
   final Isolate _isolate;
   final SendPort _commands;
   final StreamController<ScreenPatch> _patches;
 
+  /// @brief 会话事件流（engine → UI）：title / bell / mouseMode / 备用屏。
+  ///
+  /// **单订阅**（不是 broadcast）：控制器在没人监听时会缓存事件，所以引擎启动
+  /// 那一刻就发出的初值事件不会因为"宿主晚一步订阅"而丢掉。
+  ///
+  /// 由 [start] 建好后传进来：补丁端口的监听回调写在那个 static 方法里，
+  /// 碰不到实例成员，只能闭包捕获这两个局部对象。
+  final StreamController<EngineEvent> _events;
+
+  /// @brief 等响应的整段文本请求（requestId → 完成器）。
+  final Map<int, Completer<String>> _pendingText;
+
+  /// @brief 下一个整段文本请求号（单调递增）。
+  int _nextRequestId = 0;
+
   /// @brief 屏幕补丁流（engine → UI）。
   Stream<ScreenPatch> get patches => _patches.stream;
+
+  /// @brief 会话事件流（title / bell / mouseMode / 交互式程序）。
+  Stream<EngineEvent> get events => _events.stream;
+
+  /// @brief 向引擎要整段 scrollback 文本（请求 / 响应，带 requestId）。
+  ///
+  /// 超时（1.5s）返回空串而不是永远挂着：复制整段会话不能因为引擎忙就卡死界面。
+  Future<String> wholeSessionText() {
+    final id = ++_nextRequestId;
+    final completer = Completer<String>();
+    _pendingText[id] = completer;
+    _commands.send(_SessionTextRequest(id));
+    return completer.future.timeout(
+      const Duration(milliseconds: 1500),
+      onTimeout: () {
+        _pendingText.remove(id);
+        return '';
+      },
+    );
+  }
 
   /// @brief 启动引擎 isolate。
   static Future<TerminalEngine> start({
@@ -187,12 +301,25 @@ class TerminalEngine {
     );
     final commands = await readyPort.first as SendPort;
     readyPort.close();
+    // 事件流与整段文本的待响应表在这里建好：下面的监听回调是闭包，只能用局部变量
+    // （`start` 是 static 方法，实例成员要从返回的对象上取）。
+    final events = StreamController<EngineEvent>();
+    final pendingText = <int, Completer<String>>{};
     final controller = StreamController<ScreenPatch>();
     patchPort.listen((Object? message) {
       // `dispose()` 关掉 controller 之后，isolate 可能还有**最后一帧**在飞：
       // `StreamController.add` 会在已关闭时报 `Bad state: Cannot add event
       // after closing`。这不是"丢帧"，帧本来就没人收了；不吞掉的话会变成
       // 测试里"after the test had completed"的未捕获异常。
+      // 事件与文本响应不走补丁流，先分派掉（同一个端口，顺序天然一致）。
+      if (message is EngineEvent) {
+        if (!events.isClosed) events.add(message);
+        return;
+      }
+      if (message is EngineTextResponse) {
+        pendingText.remove(message.requestId)?.complete(message.text);
+        return;
+      }
       if (controller.isClosed) return;
       if (message is! ScreenPatch) return;
       // 埋点：补丁从引擎 isolate 发出 → 本 isolate 收到（`lat_us` 是跨 isolate
@@ -207,7 +334,7 @@ class TerminalEngine {
       );
       controller.add(message);
     });
-    return TerminalEngine._(isolate, commands, controller);
+    return TerminalEngine._(isolate, commands, controller, events, pendingText);
   }
 
   /// @brief 把远端原始输出交给引擎解析。
@@ -235,7 +362,13 @@ class TerminalEngine {
   void dispose() {
     _commands.send(const _EngineCommand.dispose());
     _isolate.kill(priority: Isolate.immediate);
+    // 还挂着的整段文本请求要收尾：不完成的话调用方会一直 await（点了复制没反应）。
+    for (final completer in _pendingText.values) {
+      if (!completer.isCompleted) completer.complete('');
+    }
+    _pendingText.clear();
     unawaited(_patches.close());
+    unawaited(_events.close());
   }
 }
 
@@ -264,6 +397,24 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   var cols = bootstrap.cols;
   var rows = bootstrap.rows;
   terminal.resize(cols, rows);
+
+  // ---------------------------------------------- 会话事件（5.1 / 5.2） --
+  //
+  // 老路径把这两个回调直接挂到 `Terminal` 上、由 xterm 同步回调页面；新路径的
+  // 远端输出只进这个 isolate，所以回调必须在这里接住再经端口发回 UI。
+  // 标题只发**变化**：洪峰里 OSC 会把同一个标题反复重设。
+  String? eventTitle;
+
+  terminal.onBell = () {
+    bootstrap.patchPort.send(const EngineEvent(kind: EngineEvent.kindBell));
+  };
+  terminal.onTitleChange = (title) {
+    if (title == eventTitle) return;
+    eventTitle = title;
+    bootstrap.patchPort.send(
+      EngineEvent(kind: EngineEvent.kindTitle, text: title),
+    );
+  };
 
   final commandPort = ReceivePort();
   bootstrap.readyPort.send(commandPort.sendPort);
@@ -391,7 +542,38 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
     return out;
   }
 
+  // -------------------------------------- 模式类事件（5.3 / 5.4） --
+  //
+  // xterm 没有给 mouseMode / 备用屏变化提供回调，只能每轮解析完比一次当前值。
+  // 初值也发（`null` → 首个实际值），页面因此能拿到"确实没开"的确定状态。
+  MouseMode? lastMouseMode;
+  bool? lastAltScreen;
+
+  /// @brief 把模式变化推给 UI；值没变就一条都不发。
+  void emitModeEvents() {
+    final alt = terminal.isUsingAltBuffer;
+    if (lastAltScreen != alt) {
+      lastAltScreen = alt;
+      bootstrap.patchPort.send(
+        EngineEvent(
+          kind: EngineEvent.kindInteractiveProgram,
+          interactive: alt,
+        ),
+      );
+    }
+    final mode = terminal.mouseMode;
+    if (lastMouseMode != mode) {
+      lastMouseMode = mode;
+      bootstrap.patchPort.send(
+        EngineEvent(kind: EngineEvent.kindMouseMode, mouseMode: mode),
+      );
+    }
+  }
+
   void emit({bool full = false}) {
+    // 事件先发：`?1000h` 与备用屏切换经常**一个 cell 都不改**，放到下面
+    // "没变化就 return" 之后就会被永久漏掉。
+    emitModeEvents();
     final start = currentStart();
     final live = liveStart();
     final window = visibleLines(start);
@@ -509,6 +691,16 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   emit(full: true);
 
   await for (final message in commandPort) {
+    // 整段文本请求走同一个端口 → 顺序与写入一致（拿到的一定是请求时刻的缓冲）。
+    if (message is _SessionTextRequest) {
+      bootstrap.patchPort.send(
+        EngineTextResponse(
+          requestId: message.requestId,
+          text: terminal.buffer.getText(),
+        ),
+      );
+      continue;
+    }
     if (message is! _EngineCommand) continue;
     switch (message.op) {
       case 'write':
