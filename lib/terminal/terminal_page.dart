@@ -29,6 +29,8 @@ import 'engine/terminal_selection.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
+import 'terminal_dismiss.dart';
+import 'terminal_tab_guard.dart';
 import 'terminal_pickers.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
@@ -1085,12 +1087,43 @@ class _TerminalPageState extends State<TerminalPage> {
     final choice = await pending;
 
     if (!mounted || choice == null || choice == 'cancel') return;
-    if (choice == 'no') {
-      // 原版 `BackgroundPrompt`：选「否」= 不保持后台 = 断连并回收会话。
-      _controller.removeListener(_onSessionChanged);
-      await SessionHost.instance.close(widget.connection.id);
+    // 埋点：用户真的点了「是」/「否」（日志 `dismiss t=yes|no`）。这是
+    // "点「否」→ 主界面出现"这条时间线的起点，与后面的 `home_frame` 相减。
+    InputDiag.dismiss(choice);
+    final dismissWatch = Stopwatch()..start();
+
+    /// 立刻退出本页，并把"主界面重新出现的首个后帧"记下来。
+    ///
+    /// pop 与后帧登记必须在**同一个同步栈**里：刷屏时每一帧都在排队，先登记
+    /// 后帧再 pop 会被算进上一帧，量出来的数字就不代表用户看到的那一帧了。
+    void popAndMarkHome() {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        InputDiag.homeFrame(dismissWatch.elapsedMicroseconds);
+      });
     }
-    if (mounted) Navigator.of(context).pop();
+
+    if (choice == 'yes') {
+      // 「是」= 保持会话在后台跑：本来就没有要清理的东西，直接退出。
+      popAndMarkHome();
+      return;
+    }
+
+    // ---------------------------------------------------------------- 「否」--
+    // 原版 `BackgroundPrompt`：选「否」= 不保持后台 = 断连并回收会话。
+    //
+    // **顺序是硬要求**：先 pop 让页面在同一帧退出，清理扔到后台。
+    // 这里曾经写成 `await SessionHost.instance.close(...)` 之后才 pop：`close()`
+    // 要等 SSH 通道断开 + 引擎/端口转发回收，刷屏时是几百毫秒级别的活，用户在
+    // 那段时间里盯着一个已经点掉对话框、却还没退出的终端页 —— 就是他说的
+    // 「点击了'否'触发返回到主界面不是立即返回，阻塞」。
+    _controller.removeListener(_onSessionChanged);
+    dismissThenCleanup(
+      pop: popAndMarkHome,
+      cleanup: () => SessionHost.instance.close(widget.connection.id),
+      trace: InputDiag.cleanup,
+    );
   }
 
   // ---------------------------------------------------------- 构建 --
@@ -1104,7 +1137,15 @@ class _TerminalPageState extends State<TerminalPage> {
     // 状态栏 + 56 —— 本页实测 104.8dp，而真正的状态栏只有 48.8dp。
     final topInset = MediaQuery.paddingOf(context).top;
 
-    return PopScope(
+    // Tab 在**整页**这一层就被翻成 0x09（`TerminalTabGuard` 内部是一个
+    // `Shortcuts` + `Actions`）。不能指望输入接收器的 `Focus.onKeyEvent`：
+    // 焦点只要不在它身上（键位条按钮 / 路由 FocusScope / 输入法收走再还回来），
+    // Tab 就会冒到 `WidgetsApp` 的默认 `Shortcuts`（Tab → `NextFocusIntent`），
+    // 焦点被遍历搬走 → 输入法连接断开、终端冻结，且 `\t` 一次都没发出去。
+    // 这一层在焦点链上恒在（只要焦点还在本页子树里），比默认 Shortcuts 更近。
+    return TerminalTabGuard(
+      onTab: () => _sendInput('\t', 'key-tab'),
+      child: PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
@@ -1200,6 +1241,7 @@ class _TerminalPageState extends State<TerminalPage> {
               ),
           ],
         ),
+      ),
       ),
     );
   }

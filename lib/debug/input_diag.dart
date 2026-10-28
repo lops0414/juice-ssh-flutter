@@ -350,6 +350,34 @@ class InputDiag {
     log('back', <String, Object?>{'at': stage});
   }
 
+  /// @brief 用户在 `background_session` 对话框上点了「是」/「否」。
+  ///
+  /// 日志形如 `dismiss t=no`。它是"返回键到主界面"这条时间线的**起点**：
+  /// 与后面的 `home_frame` 相减，就是用户点完「否」到主界面重新出现的毫秒数。
+  static void dismiss(String choice) {
+    if (!diag) return;
+    log('dismiss', <String, Object?>{'t': choice});
+  }
+
+  /// @brief 页面 pop 之后的**首个后帧** = 主界面重新出现。
+  ///
+  /// [micros] 是同一只 `Stopwatch` 从 `dismiss` 起量到的微秒数，所以不需要
+  /// 依赖日志行里的时间戳（跨 isolate 写盘的顺序不保证）。
+  static void homeFrame(int micros) {
+    if (!diag) return;
+    log('home_frame', <String, Object?>{'us': micros});
+  }
+
+  /// @brief 会话清理（`SessionHost.close`）的进度与耗时。
+  ///
+  /// 改造后它**不在**返回路径上（pop 之后才跑）；这条日志的唯一用途是量出
+  /// 改造前那一段"点了「否」却还卡在终端页"的时间：`ev=cleanup_done` 的
+  /// `us` 就是旧代码 `await close()` 的阻塞时长。
+  static void cleanup(String event, int micros) {
+    if (!diag) return;
+    log('cleanup', <String, Object?>{'ev': event, 'us': micros});
+  }
+
   /// @brief 字符码列表，逗号分隔（空串给 `-`）。
   static String codeList(String text) {
     if (text.isEmpty) return '-';
