@@ -224,12 +224,15 @@ void main() {
       // 宽度不变（51）：软键盘式"网格立刻跟随盒子"，但**不结算**、不发 window-change；
       // 宽度变化（106）：转屏式"尺寸调整中"，网格一动不动。
       final widthChanged = size[0] != 51;
-      expect(terminal.isResizing, widthChanged,
-          reason: '尺寸 ${size[0]}x${size[1]} 的状态不对');
-      expect(terminal.viewWidth, 51, reason: '网格宽度被提前改了');
+      // 宽度变化（转屏）必须进入"尺寸调整中"；宽度不变的中间尺寸**可以**仍处于
+      // 同一个settle 窗口里（转屏常连带键盘高度变化，两者合并成 1 次结算），
+      // 所以这里只断言"网格没被提前改、没结算、没发 window-change"。
       if (widthChanged) {
+        expect(terminal.isResizing, isTrue,
+            reason: '尺寸 ${size[0]}x${size[1]} 应进入尺寸调整中');
         expect(terminal.viewHeight, greaterThan(5));
       }
+      expect(terminal.viewWidth, 51, reason: '网格宽度被提前改了');
       expect(_units(terminal), before, reason: '中间尺寸改动了缓冲区内容');
       expect(terminal.appliedResizeCount, resizeBefore,
           reason: '中间尺寸触发了一次 resize');
@@ -263,7 +266,14 @@ void main() {
     final countBefore = terminal.appliedResizeCount;
     terminal.resize(106, 1);
     terminal.resize(51, 2);
-    expect(terminal.hasPendingResize, isFalse);
+    // 退化尺寸必须被**直接丢弃**：不结算、不改网格、不碰缓冲区。
+    // 注意：`_rotate(51,20)` 是"只变高度"，网格已即时跟随、pending 只用于稍后补通知，
+    // 所以这里先结算掉那次高度变化，再看退化尺寸有没有留下新的 pending。
+    terminal.flushPendingResize();
+    expect(terminal.hasPendingResize, isFalse, reason: '退化尺寸不应留下待结算的 resize');
+    terminal.resize(106, 1);
+    terminal.resize(51, 2);
+    expect(terminal.hasPendingResize, isFalse, reason: '退化尺寸不应留下待结算的 resize');
     expect(_units(terminal), before);
     expect(terminal.appliedResizeCount, countBefore);
     expect(terminal.viewWidth, 51);
