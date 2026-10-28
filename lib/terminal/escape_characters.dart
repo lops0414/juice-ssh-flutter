@@ -15,6 +15,15 @@ String? escapeForLogicalKey(LogicalKeyboardKey key) {
   if (key == LogicalKeyboardKey.arrowLeft) return '\x1b[D';
   if (key == LogicalKeyboardKey.home) return '\x1b[H';
   if (key == LogicalKeyboardKey.end) return '\x1b[F';
+  // Tab 必须在这里就翻成 **0x09**。之前缺这一行，Tab 一路 `ignored` 冒到
+  // `WidgetsApp` 的默认 `Shortcuts`（Tab → `NextFocusIntent`），焦点被焦点遍历
+  // 从输入接收器上移走：轻则 `\t` 一次都没发（zsh 补全弹不出来），重则
+  // `_onFocusChanged` 立刻 `_closeConnection()`，键盘连接断开、焦点在页面控件
+  // 之间循环 —— 真机上表现为"按 Tab 整个终端冻结"。
+  //
+  // 只发 `\t`，**不**自己发明 Shift+Tab 的 `ESC [ Z`：本复刻没在别处映射过
+  // back-tab，宁可按用户口径"Tab = 0x09"统一处理，也不留下没验证过的序列。
+  if (key == LogicalKeyboardKey.tab) return '\t';
   return null;
 }
 

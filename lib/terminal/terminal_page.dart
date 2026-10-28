@@ -774,6 +774,14 @@ class _TerminalPageState extends State<TerminalPage> {
         unawaited(_toggleSoftKeyboard());
         return;
     }
+    // 新引擎路径的 Tab：`handleKeyTag` 只把按键写进**旧的** xterm `Terminal`，
+    // 而新路径（`NEW_TERMINAL=true`）画的是 `newTerminalScreen`、发的是
+    // `sendText`，两条链路不互通 —— 用户实测"软键盘上按 Tab 弹不出 zsh 补全"
+    // 正是屏幕键位条上的 Tab 在新路径里空转。这里显式发 0x09。
+    if (_newTerminalActive && tag == KeyTag.tab) {
+      _sendInput('\t', 'key');
+      return;
+    }
     _controller.handleKeyTag(tag);
     setState(() {});
   }

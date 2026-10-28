@@ -211,6 +211,29 @@ class TerminalInputReceiverState extends State<TerminalInputReceiver>
 
   /// @brief 按键事件：组词过程中不抢键（交给输入法），否则交回页面。
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    // Tab 必须在**焦点遍历之前**被吃掉，也不能交给下面的组词守卫。
+    //
+    // 真机上同一根因的两个缺陷（用户实测）：
+    // * 软键盘上按 Tab 弹不出 zsh 补全 —— 事件一路 `ignored` 冒到 `WidgetsApp`
+    //   的默认 `Shortcuts`（Tab → `NextFocusIntent`），`\t` 一次都没发出去；
+    // * 用 Hacker's Keyboard 按 Tab 整个终端冻结 —— 焦点被遍历移走，本类的
+    //   `_onFocusChanged` 立刻 `_closeConnection()`，键盘连接断开、焦点在页面
+    //   控件之间循环。
+    //
+    // 所以这里先认 Tab，并且**无论页面回调认不认都返回 `handled`**：页面已处理
+    // （线上 `_onEngineKeyEvent` 经 `escapeForLogicalKey` 把 Tab 翻成 `\t`，
+    // 日志里记 `src=key`）就不再补发；页面没处理（demo 页 / 单测里回调恒为
+    // `ignored`）就补发一个 0x09。一次按键恰好一个 0x09。
+    if (event.logicalKey == LogicalKeyboardKey.tab) {
+      if (event is! KeyUpEvent) {
+        final KeyEventResult pageResult = widget.onKeyEvent(node, event);
+        if (pageResult != KeyEventResult.handled) {
+          widget.onInsert('\t');
+        }
+      }
+      // 抬起事件也要吃掉：留给遍历只会在按下已经处理过之后再动一次焦点。
+      return KeyEventResult.handled;
+    }
     if (!_value.composing.isCollapsed) {
       // 埋点：组词状态下硬件键被吞掉。若日志里这条一直出现、后面又没有
       // `input`/`send`，就是"打字完全没反馈"的直接证据。
