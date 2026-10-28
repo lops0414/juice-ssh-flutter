@@ -76,8 +76,9 @@ void main() {
       onResize: pty.record,
     );
 
-    // 首帧立即生效（连接画面里的横幅要按真实行列数写进缓冲区）。
+    // 首次布局的尺寸同样走防抖：连接后只发生一次 resize + 一个 window-change。
     terminal.resize(51, 20);
+    await _waitSettled();
     expect(terminal.viewWidth, 51);
     expect(terminal.viewHeight, 20);
 
@@ -122,6 +123,7 @@ void main() {
   test('再稳定回 51 列：同样"字符全在 + 重新重排"', () async {
     final terminal = ReflowOnSettleTerminal(settleDelay: _settle);
     terminal.resize(51, 20);
+    await _waitSettled();
     terminal.write(_payload());
     final portraitText = _squash(terminal.buffer.getText());
     final portraitMax = _maxLineLength(terminal);

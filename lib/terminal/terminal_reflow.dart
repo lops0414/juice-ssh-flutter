@@ -3,47 +3,53 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
-/// @brief 只在尺寸**稳定之后**重排一次的终端。
+/// @brief 转屏"重排但不吞字"的终端：快照 → 改尺寸 → 按新宽度重建缓冲。
 ///
-/// ## 为什么要这个类
+/// ## 为什么不能直接用 xterm 的 `reflowEnabled`
 ///
-/// xterm 的 `TerminalView` 在布局里直接调 `Terminal.resize`（`render.dart`
-/// `_resizeTerminalIfNeeded`），而 `Buffer.resize` 在宽度变化时会 **reflow**
-/// （合并被折行的逻辑行、再按新宽度重折）。转屏动画期间视口尺寸连续变化约 30 次
-/// （真机 `resize_diag.log`：`51x53 → 51x48 → … → 106x1 → 106x17 → 51x48 → …`），
-/// 于是每次变化都重排一次、并把每一次中间尺寸都发给远端 PTY：
+/// `Terminal.resize` → `Buffer.resize` 的流程有两处硬伤，都会丢历史内容：
 ///
-///  * 中间尺寸里有 `106x1` 这种退化值：`Buffer.resize` 的高度收缩分支会
-///    `lines.pop()` 掉底部行，内容真的被删；
-///  * 三十次 `SIGWINCH` 让远端 shell 反复重绘提示符，本地网格又与远端对不齐，
-///    历史行被后续输出覆盖。
+/// 1. 高度收缩分支先 `lines.pop()` 再 reflow，而 `Buffer.reflow` **只重建行、
+///    不重新定位光标**。转屏后光标会落在内容中间的行上，远端收到 `SIGWINCH`
+///    重绘提示符时就把已有输出覆盖掉了。
+/// 2. `Buffer.resize` 用 `IndexAwareCircularBuffer.replaceWith` 把 reflow 结果
+///    装回缓冲；而 `replaceWith` 在缓冲已经绕过一圈（`_startIndex != 0`，也就是
+///    scrollback 写满过一次）时会把元素写进相对 `_startIndex` 偏移的槽位，随后
+///    再把 `_startIndex` 归零 —— 结果是整段行序错位；新长度比 `maxLength` 短时
+///    更会留下空洞，`buffer.lines[i]` 直接取到 null。这就是历史 bug 里
+///    "转屏吞行 / 旧内容消失"的真正来源。
 ///
-/// 这两条正是历史上"转屏吞内容"的来源（见提交 `ab215e6` / `da2ff17`）。当时
-/// 的修法是把 `reflowEnabled` 整个关掉 —— 吞字没有了，但代价是转屏后内容再也
-/// 不按新宽度折行，与原版 JuiceSSH 不一致（原版转屏后会重排）。
+/// 所以这里**关掉 xterm 的内部 reflow**，自己按三个步骤做，每一步都可测试：
 ///
-/// ## 做法
+///  * **快照**：在 xterm 动缓冲之前，把每行的有效内容和光标位置记下来；宽度变化
+///    时用 `BufferLine.copyFrom` 把 cell（含颜色/字体属性）搬到新行，宽字符不会
+///    被劈成两半。内容只此一份，退化成"要么全对、要么全错"，不存在"少了多少行"
+///    这种不确定性；
+///  * **改尺寸**：`super.resize` 只负责发 PTY 的 `window-change`、更新行列数、
+///    复位滚屏边距；它顺手做的 pop / truncate 随后会被整体覆盖；
+///  * **重建**：按新宽度重新装箱（折行 / 合并），用 `clear()` + `pushAll` 装回去
+///    （**不用**有 bug 的 `replaceWith`），再用 CUP 序列把光标送回它原本所在的
+///    内容位置，保证后续远端输出落在正确的地方。
 ///
-/// 保留 `reflowEnabled: true`，只把"什么时候 resize"挪到尺寸稳定之后：
+/// 于是"字符零丢失"不依赖对抖动的预测：无论中间态如何、scrollback 是否写满、远端
+/// 是否正在输出，行内容都来自同一份快照，行数只可能因 `maxLines` 正常回滚而减少。
 ///
-///  * 视图尺寸每次变化仍然会调进来（`TerminalView` 的自动 resize 不用改）；
-///  * 宽 < [minColumns] 或 高 < [minRows] 的退化尺寸**直接忽略**，终端保持上一个
-///    完好尺寸，中间尺寸不会把缓冲区搞坏；
-///  * 其余尺寸记成"待生效"，[settleDelay] 内又来了新尺寸就继续等；
-///    定时器到期才真正 `super.resize` —— 一次旋转因此**只发生一次 reflow**，
-///    远端 PTY 也**只收到一次** `window-change`（`onResize` 由 `super.resize`
-///    触发，网格与 PTY 天然一致）；
-///  * 首帧（还没有过任何一次 resize）立即生效：连接画面里的横幅必须按真实行列
-///    数写进缓冲区，晚了就会被按 80x24 写进去再重排。
+/// ## 两状态模型
 ///
-/// 之所以不自己算滚动偏移、不 `buffer.lines.pop()`：历史上那样试过，导致
-/// "不滚到最后一行"。这里只是把 resize 推迟到稳定尺寸，缓冲区语义完全由 xterm
-/// 自己负责。
+/// 用户要求："应该只有 2 种状态：尺寸调整中，尺寸调整完成"。转屏动画会连发约 30
+/// 次 `Terminal.resize`（真机日志：`51x53 → 51x48 → … → 106x1 → 106x17 → …`）。
+/// 每多一次 resize 就是多一个 `SIGWINCH`，远端 shell 就会重绘一次提示符 ——
+/// 真机上看到的"重复提示符行、自动回车换行、内容整体位移"都是这么来的。
+///
+///  * **尺寸调整中**（[isResizing]）：布局回调**只记录目标尺寸**，不改网格、
+///    不 reflow、不动缓冲区、不给 PTY 发 `window-change`；
+///  * **尺寸调整完成**：只在稳定后的最终尺寸上真正 `super.resize` 一次 ——
+///    一次转屏严格 1 次 resize / 1 个 `window-change` / 1 次重排
+///    （[appliedResizeCount] 与 [requestedResizeCount] 可直接拿来断言）；
+///  * 宽 < [minColumns] 或 高 < [minRows] 的退化尺寸（如 `106x1`）**直接忽略**，
+///    连"调整中"都不进入，终端保持上一个完好尺寸；
+///  * 首次布局同样走防抖：连接时也只发生一次 resize，不额外多发 window-change。
 class ReflowOnSettleTerminal extends Terminal {
-  /// @brief @param settleDelay 尺寸稳定多久之后才真正 resize。
-  ///
-  /// 转屏动画每帧都会改尺寸，取 160ms 足以跨过动画尾帧（动画本身约 300ms，
-  /// 但最后一帧之后不会再有变化），又不会让用户感觉到延迟。
   ReflowOnSettleTerminal({
     super.maxLines,
     super.platform,
@@ -54,84 +60,95 @@ class ReflowOnSettleTerminal extends Terminal {
     this.settleDelay = const Duration(milliseconds: 160),
     this.minColumns = 20,
     this.minRows = 5,
-  }) : super(
-          // 要重排（用户实测：原版转屏后按新宽度重新折行）。
-          reflowEnabled: true,
-        );
+  }) : super(reflowEnabled: false);
 
-  /// @brief 尺寸稳定多久之后才真正 resize。
+  /// 尺寸静默多久之后才真正生效。
   final Duration settleDelay;
 
-  /// @brief 低于这个列数的尺寸视为转屏动画里的退化值，直接忽略。
+  /// 小于该列数视为旋转动画的中间态，直接忽略。
   final int minColumns;
 
-  /// @brief 低于这个行数的尺寸视为转屏动画里的退化值，直接忽略。
+  /// 小于该行数视为旋转动画的中间态，直接忽略。
   final int minRows;
 
-  /// @brief 待生效的目标尺寸；没有待生效尺寸时为 null。
+  Timer? _settleTimer;
   int? _pendingWidth;
   int? _pendingHeight;
   int? _pendingPixelWidth;
   int? _pendingPixelHeight;
 
-  /// @brief 等待尺寸稳定的定时器。
-  Timer? _settleTimer;
+  /// 两状态模型的第二态"尺寸调整中"。为 true 时布局回调**只记录目标尺寸**：
+  /// 不改网格、不 reflow、不给远端发 `window-change`。
+  bool _resizing = false;
 
-  /// @brief 是否已经真正 resize 过至少一次（首帧要立即生效）。
-  bool _sizedOnce = false;
+  /// `super.resize` 真正被调用过几次（一次 = 一个远端 `window-change`）。
+  int _appliedResizeCount = 0;
 
-  /// @brief 是否有一个还没生效的 resize。
+  /// 布局层一共请求过多少次尺寸（转屏动画里约 30 次）。
+  int _requestedResizeCount = 0;
+
+  /// 是否有等待生效的尺寸。
   bool get hasPendingResize => _pendingWidth != null;
 
+  /// 当前是否处于"尺寸调整中"。
+  bool get isResizing => _resizing;
+
+  /// 真正生效过的 resize 次数，每次对应一个远端 `window-change`。
+  int get appliedResizeCount => _appliedResizeCount;
+
+  /// 布局层请求过多少次尺寸。一次转屏应当只有最后一次真正生效。
+  int get requestedResizeCount => _requestedResizeCount;
+
   @override
-  void resize(
-    int newWidth,
-    int newHeight, [
-    int? pixelWidth,
-    int? pixelHeight,
-  ]) {
-    // 退化尺寸（转屏动画里的 106x1、51x2 …）：保持上一个完好尺寸，
-    // 既不重排也不通知远端，避免 `Buffer.resize` 的收缩分支 pop 掉内容。
-    if (newWidth < minColumns || newHeight < minRows) {
+  void resize(int newWidth, int newHeight, [int? pixelWidth, int? pixelHeight]) {
+    // 退化尺寸（转屏动画里会出现 106x1 这种）不参与任何计算：终端保持上一个
+    // 完好尺寸，既不重建也不打扰远端 PTY。
+    if (newWidth < minColumns || newHeight < minRows) return;
+
+    _requestedResizeCount++;
+    if (_kDiag) {
+      debugPrint('REFLOW request ${newWidth}x$newHeight '
+          '(now ${viewWidth}x$viewHeight, resizing=$_resizing)');
+    }
+
+    // 目标就是当前尺寸：什么都不用做（动画最后常常回到原尺寸）。
+    if (newWidth == viewWidth && newHeight == viewHeight) {
+      _clearPending();
+      _resizing = false;
       return;
     }
 
-    // 和当前尺寸一模一样：不用重排，也别再给远端发一次 window-change。
-    // （像素尺寸可能变了，但行列没变就没有重排的必要。）
-    final sameAsCurrent = _sizedOnce &&
-        newWidth == viewWidth &&
-        newHeight == viewHeight;
-    if (sameAsCurrent) {
-      _pendingWidth = null;
-      _pendingHeight = null;
-      _pendingPixelWidth = null;
-      _pendingPixelHeight = null;
-      _settleTimer?.cancel();
-      _settleTimer = null;
-      return;
-    }
-
+    // 进入"尺寸调整中"：只记录目标，绝不碰缓冲区 / PTY。动画停下后才由
+    // [_applyPendingResize] 做唯一的一次 resize。
+    _resizing = true;
     _pendingWidth = newWidth;
     _pendingHeight = newHeight;
     _pendingPixelWidth = pixelWidth;
     _pendingPixelHeight = pixelHeight;
 
-    // 首帧：连接画面已经摆好、横幅马上要写进来，必须立刻拿到真实行列数。
-    if (!_sizedOnce) {
-      _applyPendingResize();
-      return;
-    }
-
-    // 之后的每次变化都只是"候选尺寸"：等动画停下来再算数。
     _settleTimer?.cancel();
     _settleTimer = Timer(settleDelay, _applyPendingResize);
   }
 
-  /// @brief 把待生效尺寸真正应用到终端（尺寸稳定、或首帧、或测试主动 flush）。
-  @visibleForTesting
-  void flushPendingResize() => _applyPendingResize();
+  /// 取消尚未生效的 resize（会话销毁时调用）。
+  void cancelPendingResize() => _clearPending();
 
-  /// @brief 应用待生效尺寸；尺寸没变时什么都不做。
+  /// 测试用：跳过等待，立即让待生效尺寸生效。
+  @visibleForTesting
+  void flushPendingResize() {
+    if (!hasPendingResize) return;
+    _applyPendingResize();
+  }
+
+  void _clearPending() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    _pendingWidth = null;
+    _pendingHeight = null;
+    _pendingPixelWidth = null;
+    _pendingPixelHeight = null;
+  }
+
   void _applyPendingResize() {
     _settleTimer?.cancel();
     _settleTimer = null;
@@ -147,26 +164,238 @@ class ReflowOnSettleTerminal extends Terminal {
     _pendingPixelWidth = null;
     _pendingPixelHeight = null;
 
-    if (_sizedOnce && width == viewWidth && height == viewHeight) return;
+    if (width == viewWidth && height == viewHeight) {
+      _resizing = false;
+      return;
+    }
 
-    _sizedOnce = true;
+    // 1. 在缓冲还干净的时候，先算出"重建后的缓冲"（内容 + 光标位置）。
+    final rebuilt = _rebuildBuffer(width, height);
+    if (_kDiag) _log('before');
+
+    // 2. 唯一的一次 resize：PTY 的 window-change 在这里发出，行列数和滚屏边距
+    //    由它维护。它可能顺手 pop / truncate 缓冲，第 3 步会整体覆盖掉。
     super.resize(width, height, pixelWidth, pixelHeight);
+    _appliedResizeCount++;
 
-    // `Terminal.resize` 自己不会通知监听者（只有 `write` 会），而
-    // `RenderTerminal` 正是靠 `notifyListeners` 才重新布局/重绘。
-    // 少了这一下，远端不出声时画面会一直停在旧网格上。
+    // 3. 用快照重建缓冲，并把光标送回内容所在的位置。
+    if (rebuilt != null) _installBuffer(rebuilt);
+
+    _resizing = false;
+
+    if (_kDiag) {
+      _log('after');
+      debugPrint('REFLOW applied #$_appliedResizeCount '
+          '($_requestedResizeCount 次布局请求 → 1 次 resize / 1 个 window-change)');
+    }
+
+    // `Terminal.resize` 自己不通知监听者（只有 write 会），少了这一下渲染层在
+    // 远端不出声时会一直停在旧网格上。
     notifyListeners();
   }
 
-  /// @brief 取消尚未生效的 resize（xterm 的 `Terminal` 没有 `dispose`）。
-  ///
-  /// 会话销毁时调用：免得定时器在会话已经拆掉之后又把尺寸发给远端 PTY。
-  void cancelPendingResize() {
-    _settleTimer?.cancel();
-    _settleTimer = null;
-    _pendingWidth = null;
-    _pendingHeight = null;
-    _pendingPixelWidth = null;
-    _pendingPixelHeight = null;
+  // ---------------------------------------------------------------------------
+  // 重建缓冲
+  // ---------------------------------------------------------------------------
+
+  /// 按 [newWidth] / [newHeight] 重建缓冲区内容；备用屏幕返回 null（全屏应用
+  /// 没有回滚缓冲，沿用 xterm 自己的行为）。
+  _RebuiltBuffer? _rebuildBuffer(int newWidth, int newHeight) {
+    final buffer = this.buffer;
+    if (buffer.isAltBuffer) return null;
+
+    final oldWidth = viewWidth;
+    final lines = buffer.lines;
+    final count = lines.length;
+    if (count == 0) return null;
+
+    final parts = List<_LinePart>.generate(count, (i) {
+      final line = lines[i];
+      return _LinePart(
+        line,
+        // 用旧宽度取有效内容：变窄时不能把已经折行的内容当成"到边就被裁掉"。
+        line.getTrimmedLength(oldWidth),
+        line.isWrapped,
+      );
+    });
+
+    final cursorAbsolute = buffer.absoluteCursorY.clamp(0, count - 1);
+    final cursorX = buffer.cursorX;
+
+    final out = <BufferLine>[];
+    var cursorIndex = -1;
+    var cursorColumn = 0;
+
+    if (newWidth == oldWidth) {
+      // 宽度没变：行对象原样装回，不拷贝任何 cell。
+      for (final part in parts) {
+        out.add(part.line);
+      }
+      cursorIndex = cursorAbsolute;
+      cursorColumn = cursorX;
+    } else {
+      var i = 0;
+      while (i < count) {
+        final groupStart = i;
+        final members = <_LinePart>[parts[i]];
+        // 逻辑行 = 首行 + 后续带 isWrapped 标记的续行。
+        while (i + 1 < count && parts[i + 1].wrapped) {
+          i++;
+          members.add(parts[i]);
+        }
+        final groupEnd = i;
+        i++;
+
+        final chunkStart = out.length;
+        final cursorMemberIndex =
+            cursorAbsolute >= groupStart && cursorAbsolute <= groupEnd
+                ? cursorAbsolute - groupStart
+                : -1;
+        var cursorOffset = -1;
+        if (cursorMemberIndex >= 0) {
+          var acc = 0;
+          for (var k = 0; k < cursorMemberIndex; k++) {
+            acc += members[k].trimmed;
+          }
+          cursorOffset = acc + cursorX;
+        }
+
+        var chunk = BufferLine(newWidth);
+        var chunkLength = 0;
+        for (final member in members) {
+          var from = 0;
+          while (from < member.trimmed) {
+            var take = member.trimmed - from;
+            final space = newWidth - chunkLength;
+            if (take > space) take = space;
+            // 不要把双宽字符劈成两半（与 xterm 自己的处理一致）。
+            if (take > 0 && member.line.getWidth(from + take - 1) == 2) {
+              take--;
+            }
+            if (take <= 0) {
+              chunk.isWrapped = true;
+              out.add(chunk);
+              chunk = BufferLine(newWidth);
+              chunkLength = 0;
+              continue;
+            }
+            chunk.copyFrom(member.line, from, chunkLength, take);
+            from += take;
+            chunkLength += take;
+            if (chunkLength == newWidth) {
+              chunk.isWrapped = true;
+              out.add(chunk);
+              chunk = BufferLine(newWidth);
+              chunkLength = 0;
+            }
+          }
+        }
+
+        final chunkCount = out.length - chunkStart;
+        if (chunkLength > 0 || chunkCount == 0) {
+          // 逻辑行到此结束：末段不再带折行标记。
+          chunk.isWrapped = false;
+          out.add(chunk);
+        } else {
+          // 内容正好填满：最后一个已入列的段才是逻辑行末尾。
+          out[out.length - 1].isWrapped = false;
+        }
+
+        if (cursorOffset >= 0) {
+          final groupChunks = out.length - chunkStart;
+          final index = (cursorOffset ~/ newWidth).clamp(0, groupChunks - 1);
+          cursorIndex = chunkStart + index;
+          cursorColumn =
+              (cursorOffset - index * newWidth).clamp(0, newWidth - 1);
+        }
+      }
+    }
+
+    if (cursorIndex < 0) {
+      cursorIndex = out.length - 1;
+      cursorColumn = 0;
+    }
+
+    // 每行都要铺满新宽度：`copyFrom` 只把行拉到内容长度，长度小于 viewWidth 的
+    // 行会让远端随后的写入落在 `_length` 之外（`getTrimmedLength` 看不见）。
+    for (final line in out) {
+      if (line.length != newWidth) line.resize(newWidth);
+    }
+
+    // 光标以下的空行只是屏幕填充：转屏后留着它们会把内容顶出可视区。
+    while (out.length - 1 > cursorIndex &&
+        out.last.getTrimmedLength(newWidth) == 0) {
+      out.removeLast();
+    }
+
+    // 缓冲至少要能铺满一屏。
+    while (out.length < newHeight) {
+      out.add(BufferLine(newWidth));
+    }
+
+    return _RebuiltBuffer(out, cursorIndex, cursorColumn);
   }
+
+  void _installBuffer(_RebuiltBuffer rebuilt) {
+    final buffer = this.buffer;
+    final lines = buffer.lines;
+
+    lines.clear();
+    // pushAll 超出 maxLines 时丢掉最旧的行，符合回滚缓冲的语义。
+    lines.pushAll(rebuilt.lines);
+
+    final dropped = rebuilt.lines.length - lines.length;
+    final absolute = (rebuilt.cursorIndex - dropped).clamp(0, lines.length - 1);
+    final row = (absolute - (lines.length - viewHeight)).clamp(0, viewHeight - 1);
+    final column = rebuilt.cursorColumn.clamp(0, viewWidth - 1);
+
+    if (buffer.cursorY != row || buffer.cursorX != column) {
+      // `Buffer` 没有公开的光标定位 API，用 CUP 序列把光标送回内容所在位置。
+      // 此时 `super.resize` 已把滚屏边距复位成整屏，CUP 即绝对定位。
+      write('\x1b[${row + 1};${column + 1}H');
+    }
+  }
+
+  void _log(String tag) {
+    final buffer = this.buffer;
+    var nonEmpty = 0;
+    var chars = 0;
+    var hash = 0;
+    for (var i = 0; i < buffer.lines.length; i++) {
+      final line = buffer.lines[i];
+      final length = line.getTrimmedLength(viewWidth);
+      if (length > 0) {
+        nonEmpty++;
+        chars += length;
+        for (var c = 0; c < length; c++) {
+          hash = (hash + line.getCodePoint(c)) & 0x7fffffff;
+        }
+      }
+    }
+    debugPrint('REFLOW $tag ${viewWidth}x$viewHeight lines=${buffer.lines.length} '
+        'nonEmpty=$nonEmpty chars=$chars hash=$hash '
+        'cursor=(${buffer.cursorX},${buffer.cursorY}) '
+        'abs=${buffer.absoluteCursorY} alt=${buffer.isAltBuffer}');
+  }
+}
+
+const bool _kDiag = bool.fromEnvironment('REFLOW_DIAG');
+
+class _LinePart {
+  const _LinePart(this.line, this.trimmed, this.wrapped);
+
+  final BufferLine line;
+  final int trimmed;
+  final bool wrapped;
+}
+
+class _RebuiltBuffer {
+  const _RebuiltBuffer(this.lines, this.cursorIndex, this.cursorColumn);
+
+  final List<BufferLine> lines;
+
+  /// 光标所在行在 [lines] 中的下标。
+  final int cursorIndex;
+
+  final int cursorColumn;
 }
