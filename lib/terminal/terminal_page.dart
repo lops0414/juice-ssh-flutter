@@ -22,6 +22,8 @@ import '../widgets/keep_alive_dialog.dart';
 import '../widgets/juice_dialogs.dart';
 import '../widgets/juice_popup_menu.dart';
 import 'bell_notifications.dart';
+import 'engine/terminal_screen_view.dart';
+import 'engine/terminal_selection.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
@@ -196,6 +198,21 @@ class _TerminalPageState extends State<TerminalPage> {
 
   /// @brief 单元格像素尺寸（与 xterm 内部算法一致），供点击换算使用。
   Size _cellSizePx = Size.zero;
+
+  /// @brief 新引擎路径的选区（绝对行号坐标，见 [TerminalSelection]）。
+  TerminalSelection? _engineSelection;
+
+  /// @brief 新引擎滚动请求的目标起始行。
+  ///
+  /// 拖动会连发好几条请求，而补丁回来前 controller 里还是旧值；拿旧值当基准
+  /// 会丢步（连拖三格只滚一格），所以记住"用户想要的位置"再累加（同 demo 页）。
+  int? _enginePendingStart;
+
+  /// @brief 已经同步给引擎的网格列数（避免每帧重复 resize）。
+  int _engineCols = 0;
+
+  /// @brief 已经同步给引擎的网格行数。
+  int _engineRows = 0;
 
 
 
@@ -376,11 +393,35 @@ class _TerminalPageState extends State<TerminalPage> {
 
   // ---------------------------------------------------------- 复制 --
 
+  /// @brief 新终端引擎是否在驱动画面（决定渲染 / 滚动 / 选择 / 复制走哪条路径）。
+  bool get _newTerminalActive => _controller.newTerminalActive;
+
   /// @brief "Copy (whole session)" —— 整段回滚缓冲（10000 行）。
   String get _wholeSession => _controller.bufferText;
 
+  /// @brief 新引擎当前可见窗口的文本（整窗复制 / 兜底用）。
+  String get _engineScreenText {
+    final screen = _controller.newTerminalScreen;
+    if (screen == null) return '';
+    return screen.rows.join('\n').trimRight();
+  }
+
   /// @brief "Copy (from screen)" —— 有选区就复制选区，否则复制当前可见区。
   String get _fromScreen {
+    final screen = _controller.newTerminalScreen;
+    if (screen != null) {
+      final engineSelection = _engineSelection;
+      if (engineSelection != null) {
+        final text = selectionToText(
+          cellRows: screen.cellRows,
+          firstLine: screen.firstLine,
+          cols: screen.cols,
+          selection: engineSelection,
+        );
+        if (text.trim().isNotEmpty) return text;
+      }
+      return _engineScreenText;
+    }
     final selection = _terminalController.selection;
     final buffer = _controller.terminal.buffer;
     if (selection != null) {
@@ -791,7 +832,13 @@ class _TerminalPageState extends State<TerminalPage> {
 
     switch (action) {
       case 'copy_screen':
-        _beginScreenCopy();
+        // 新引擎路径的选择走长按手势（`TerminalScreenView.onSelectionChanged`），
+        // 没有旧路径那套两段式提示条；菜单这里直接复制当前选区（没选区就整窗）。
+        if (_newTerminalActive) {
+          await _copyToClipboard(_fromScreen);
+        } else {
+          _beginScreenCopy();
+        }
       case 'copy_session':
         await _copyToClipboard(_wholeSession);
       case 'paste':
@@ -1214,6 +1261,13 @@ class _TerminalPageState extends State<TerminalPage> {
     _swipeStart = event.position;
     _swipeStartAt = event.timeStamp;
     _pressStartedAt = DateTime.now();
+    // 新引擎路径的长按归 `TerminalScreenView` 的选区手势：这里不再排队上下文
+    // 菜单，否则两者会在 500ms 同时冒出来。菜单改由右上角的按钮打开
+    // （见 `_engineMenuChip`）—— 清屏/粘贴/片段仍然可达。
+    if (_newTerminalActive) {
+      _longPressToken++;
+      return;
+    }
     // 两段式选择期间不弹上下文菜单：把长按/拖动让给 `TerminalView` 自己的选区识别。
     // 否则用户按提示"拖到选区起点"时只会反复弹出菜单，永远选不中（用户报的第 5 条）。
     if (_selectingStart || _selectingEnd) {
@@ -1494,12 +1548,14 @@ class _TerminalPageState extends State<TerminalPage> {
               // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
               // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
               // 滚到底时首行不会再被切成半行（真机横屏上那截"脏字"就是它）。
+              TerminalGridFit? grid;
               if (cell.width > 0 && cell.height > 0) {
                 final fit = fitTerminalGrid(
                   available: size,
                   cell: cell,
                   margin: margin.toDouble(),
                 );
+                grid = fit;
                 final extraX = size.width - fit.width;
                 final extraY = size.height - fit.height;
                 _terminalViewPadding = EdgeInsets.fromLTRB(
@@ -1513,11 +1569,19 @@ class _TerminalPageState extends State<TerminalPage> {
               if (_terminalLayoutSize != size) {
                 final first = _terminalLayoutSize == null;
                 _terminalLayoutSize = size;
-                // 布局**之后**再量一次：xterm 的 resize 发生在布局里，构建期读到的
-                // 行列数永远落后一拍（旋转问题的诊断就卡在这里）。
-                WidgetsBinding.instance.addPostFrameCallback(
-                  (_) => _afterLayout(first ? 'first' : 'resize'),
-                );
+                // 新引擎路径没有 `TerminalView`，行列数由 `_syncEngineGrid` 直接
+                // 算给引擎，不能再拿旧 `Terminal` 的缓冲做 trim/贴底（那是空缓冲）。
+                if (!_newTerminalActive) {
+                  // 布局**之后**再量一次：xterm 的 resize 发生在布局里，构建期读到的
+                  // 行列数永远落后一拍（旋转问题的诊断就卡在这里）。
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _afterLayout(first ? 'first' : 'resize'),
+                  );
+                }
+              }
+              if (_newTerminalActive) {
+                if (grid != null) _syncEngineGrid(grid, cell);
+                return _buildEngineScreen();
               }
               // 一次性几何诊断：用来定位"终端内容不从顶端开始"（用户报的第 1 条）。
               // 画布确实从 y=128 起（与原版一致），但第一行内容落在 y=241/274，
@@ -1619,6 +1683,11 @@ class _TerminalPageState extends State<TerminalPage> {
             },
           ),
         ),
+        // 新引擎路径的浮层：回到底部角标 + 长按菜单入口（见 `_engineMenuChip`）。
+        if (_newTerminalActive) ...[
+          Positioned(left: 8, top: 8, child: _engineScrollChip()),
+          Positioned(right: 8, top: 8, child: _engineMenuChip()),
+        ],
         if (_controller.state == TerminalSessionState.closed)
           Positioned(
             left: 0,
@@ -1629,6 +1698,159 @@ class _TerminalPageState extends State<TerminalPage> {
             ),
           ),
       ],
+    );
+  }
+
+  // ------------------------------------------- 新终端引擎（M3c） --
+
+  /// @brief 把网格尺寸同步给引擎（新路径没有 `TerminalView` 帮忙 resize）。
+  ///
+  /// 退化尺寸（旋转动画里视口会被压到几行）直接丢掉：引擎自己也有一道
+  /// `cols < 20 || rows < 5` 的过滤，这里先挡一层，免得把远端 pty 也缩成 1 行。
+  void _syncEngineGrid(TerminalGridFit grid, Size cell) {
+    if (grid.columns < 20 || grid.rows < 5) return;
+    if (grid.columns == _engineCols && grid.rows == _engineRows) return;
+    _engineCols = grid.columns;
+    _engineRows = grid.rows;
+    // 旧 `Terminal` / 引擎 / 远端 PTY 由 controller 一起同步（见 `resizeFromLayout`）。
+    _controller.resizeFromLayout(
+      grid.columns,
+      grid.rows,
+      pixelWidth: (cell.width * grid.columns).round(),
+      pixelHeight: (cell.height * grid.rows).round(),
+    );
+  }
+
+  /// @brief 新路径的终端主体：引擎补丁驱动的自绘屏幕。
+  ///
+  /// 主题、字号、`textScaler` 与旧路径取同一份（`surfaceTheme` / `textStyle` /
+  /// `MediaQuery.textScalerOf`），像素才能对得上（parity 测试锁的就是这套口径）。
+  Widget _buildEngineScreen() {
+    final screen = _controller.newTerminalScreen;
+    if (screen == null) return const SizedBox.expand();
+    final style = _controller.textStyle;
+    return Listener(
+      // 与旧路径同名的裸指针层：轻点切键位条 / 水平滑动发按键仍然可用；
+      // 长按归 `TerminalScreenView` 的选区手势（旧路径的长按菜单见 `_engineMenuChip`）。
+      key: const ValueKey<String>('juice-engine-listener'),
+      onPointerDown: _onTerminalPointerDown,
+      onPointerMove: _onTerminalPointerMove,
+      onPointerUp: _onTerminalPointerUp,
+      onPointerCancel: _onTerminalPointerCancel,
+      child: TerminalScreenView(
+        key: const ValueKey<String>('juice-engine-screen'),
+        controller: screen,
+        theme: _controller.surfaceTheme,
+        fontFamily: style.fontFamily,
+        fontFamilyFallback: style.fontFamilyFallback,
+        fontSize: style.fontSize,
+        textScaler: MediaQuery.textScalerOf(context),
+        padding: _terminalViewPadding,
+        selection: _engineSelection,
+        onScrollLines: _engineScrollBy,
+        onSelectionChanged: _onEngineSelection,
+        onSelectionEnd: () => unawaited(_copyEngineSelection()),
+      ),
+    );
+  }
+
+  /// @brief 新路径的竖直拖动 → 引擎滚动请求（正数向底部，负数向历史）。
+  void _engineScrollBy(int lines) {
+    final screen = _controller.newTerminalScreen;
+    if (screen == null || lines == 0) return;
+    final maxStart = screen.historyLines;
+    final base = _enginePendingStart ?? screen.firstLine;
+    final target = (base + lines).clamp(0, maxStart);
+    _enginePendingStart = target;
+    if (target >= maxStart) {
+      _controller.scrollEngineToBottom();
+      return;
+    }
+    _controller.scrollEngineTo(fromLine: target, count: screen.rowsCount);
+  }
+
+  /// @brief 新路径「回到底部」：回到实时跟随并收起选区。
+  void _engineBackToBottom() {
+    _enginePendingStart = null;
+    _controller.scrollEngineToBottom();
+    setState(() => _engineSelection = null);
+  }
+
+  /// @brief 新路径选区变化（长按按下 / 拖动中）：只更新画面。
+  void _onEngineSelection(TerminalSelection selection) {
+    setState(() => _engineSelection = selection);
+  }
+
+  /// @brief 新路径松手：选区 → 文本 → 系统剪贴板。
+  Future<void> _copyEngineSelection() async {
+    final screen = _controller.newTerminalScreen;
+    final selection = _engineSelection;
+    if (screen == null || selection == null) return;
+    final text = selectionToText(
+      cellRows: screen.cellRows,
+      firstLine: screen.firstLine,
+      cols: screen.cols,
+      selection: selection,
+    );
+    if (text.trim().isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    setState(() => _engineSelection = null);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(context.s('text_copied_to_clipboard'))),
+    );
+  }
+
+  /// @brief 新路径的「已上翻 N 行 · 回到底部」角标（没上翻时不占位）。
+  Widget _engineScrollChip() {
+    final screen = _controller.newTerminalScreen;
+    if (screen == null) return const SizedBox.shrink();
+    return AnimatedBuilder(
+      animation: screen,
+      builder: (context, _) {
+        final offset = screen.scrollOffset;
+        if (offset <= 0) return const SizedBox.shrink();
+        return GestureDetector(
+          key: const ValueKey<String>('juice-engine-back-to-bottom'),
+          behavior: HitTestBehavior.opaque,
+          onTap: _engineBackToBottom,
+          child: Material(
+            color: const Color(0xCC000000),
+            borderRadius: BorderRadius.circular(16),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Text(
+                '↑ 已上翻 $offset 行 · 回到底部',
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// @brief 新路径的长按菜单入口。
+  ///
+  /// 新路径的长按归选区手势了（原版语义就是长按选文本），所以"长按弹上下文菜单"
+  /// 在这个开关下换成右上角这个按钮 —— 清屏/粘贴/片段/转储仍然可达。
+  Widget _engineMenuChip() {
+    return GestureDetector(
+      key: const ValueKey<String>('juice-engine-menu'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () => unawaited(_showTerminalMenu()),
+      child: Material(
+        color: const Color(0x99000000),
+        shape: const CircleBorder(),
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Icon(
+            Icons.more_vert,
+            size: 18,
+            color: _controller.theme.foreground,
+          ),
+        ),
+      ),
     );
   }
 }

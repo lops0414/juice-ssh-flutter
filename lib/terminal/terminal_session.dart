@@ -13,10 +13,251 @@ import '../ssh/isolated_ssh_session.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
+import 'engine/terminal_engine.dart';
+import 'engine/terminal_screen_view.dart';
 import 'escape_characters.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
 import 'terminal_themes.dart';
+
+/// @brief M3c 开关：把真实终端页接到 isolate 里的引擎上（自绘补丁渲染）。
+///
+/// **默认 false**：正式包仍走 xterm `TerminalView` 那条路，行为与 M3b 完全一致。
+/// 打开方式：`flutter build apk --dart-define=NEW_TERMINAL=true`。
+const bool newTerminal = bool.fromEnvironment(
+  'NEW_TERMINAL',
+  defaultValue: false,
+);
+
+/// @brief 引擎宿主依赖的最小接口（真机实现是 [TerminalEngine]，测试可注入替身）。
+///
+/// 为什么不直接依赖 [TerminalEngine]：它的构造函数私有、只能靠 `Isolate.spawn`
+/// 起来，单测里没法断言"输入有没有被写进引擎"这类时序。抽一个接口之后，
+/// `test/terminal/new_terminal_wiring_test.dart` 用一个假端点就能覆盖开关语义。
+abstract class TerminalEngineEndpoint {
+  /// @brief 屏幕补丁流（引擎 isolate → UI）。
+  Stream<ScreenPatch> get patches;
+
+  /// @brief 把远端输出交给引擎解析。
+  void write(String data);
+
+  /// @brief 尺寸变化（旋转 / 键盘起落）。
+  void resize(int cols, int rows);
+
+  /// @brief 滚动回看：请求从绝对行号 [fromLine] 开始的历史窗口。
+  void scrollTo({required int fromLine, int count = 0});
+
+  /// @brief 滚动回看：回到实时跟随（底部）。
+  void scrollToBottom();
+
+  /// @brief 停止引擎（真机上是 kill isolate）。
+  void dispose();
+}
+
+/// @brief [TerminalEngine] → [TerminalEngineEndpoint] 的适配器。
+class _IsolateEngineEndpoint implements TerminalEngineEndpoint {
+  /// @brief 包一个已经起来的引擎。
+  _IsolateEngineEndpoint(this._engine);
+
+  /// @brief 真正的引擎宿主。
+  final TerminalEngine _engine;
+
+  @override
+  Stream<ScreenPatch> get patches => _engine.patches;
+
+  @override
+  void write(String data) => _engine.write(data);
+
+  @override
+  void resize(int cols, int rows) => _engine.resize(cols, rows);
+
+  @override
+  void scrollTo({required int fromLine, int count = 0}) =>
+      _engine.scrollTo(fromLine: fromLine, count: count);
+
+  @override
+  void scrollToBottom() => _engine.scrollToBottom();
+
+  @override
+  void dispose() => _engine.dispose();
+}
+
+/// @brief M3c：新终端引擎在会话里的宿主（isolate 生命周期 + 屏幕补丁 → controller）。
+///
+/// 这里同时是**新旧两条路径的唯一分叉点**，两个方向必须分清：
+///
+/// * 远端回显（服务端输出）→ [writeRemote] → 引擎解析，UI 只收 `ScreenPatch`；
+/// * 本地输入（按键 / 粘贴 / 片段）→ [sendInput] → **SSH 会话**，绝不写进引擎。
+///   搞反的话屏幕上会出现一份本地"回显"，与远端的 echo 叠成两遍。
+///
+/// 开关关闭时 [start] 是空操作：**不会创建 isolate**，其余方法全部直接返回，
+/// 旧路径一个字节都不受影响。
+class TerminalEngineHost {
+  /// @brief 构造。
+  ///
+  /// [enabled] 默认取编译期开关 [newTerminal]；[startEngine] 与 [sendToSession]
+  /// 是测试注入口（默认分别走 `TerminalEngine.start` 与"什么都不做"）。
+  TerminalEngineHost({
+    this.enabled = newTerminal,
+    Future<TerminalEngineEndpoint> Function(int cols, int rows)? startEngine,
+    void Function(String data)? sendToSession,
+    this.onUnavailable,
+  }) : _startEngine = startEngine ?? _startIsolate,
+       _sendToSession = sendToSession ?? ((_) {});
+
+  /// @brief 是否启用（编译期开关；测试可显式指定）。
+  final bool enabled;
+
+  /// @brief 引擎启动器（默认起一个真 isolate）。
+  final Future<TerminalEngineEndpoint> Function(int cols, int rows) _startEngine;
+
+  /// @brief 本地输入的唯一出口：SSH 会话。
+  final void Function(String data) _sendToSession;
+
+  /// @brief 引擎不可用（启动失败 / 补丁流中断）时的回调，页面据此回退旧路径。
+  VoidCallback? onUnavailable;
+
+  /// @brief 引擎端点；没启用或已停止时为 null。
+  TerminalEngineEndpoint? _endpoint;
+
+  /// @brief 补丁订阅。
+  StreamSubscription<ScreenPatch>? _subscription;
+
+  /// @brief 补丁驱动的屏幕状态。
+  TerminalScreenController? _screen;
+
+  /// @brief 引擎是否已经失败过（失败后 [active] 恒为 false）。
+  bool _failed = false;
+
+  /// @brief 宿主是否已销毁：销毁后才起来的引擎要立刻回收。
+  bool _disposed = false;
+
+  /// @brief 远端输出写进引擎的次数（测试用：确认输入没有从这里进来）。
+  int _writeCount = 0;
+
+  /// @brief 引擎是否正在驱动画面（页面据此选渲染路径 / 是否回退）。
+  bool get active =>
+      enabled && !_failed && _endpoint != null && _screen != null;
+
+  /// @brief 引擎屏幕状态；引擎没在跑时为 null。
+  TerminalScreenController? get screen => active ? _screen : null;
+
+  /// @brief 引擎是否已经失败（启动失败或补丁流中断）。
+  bool get failed => _failed;
+
+  /// @brief 远端输出进引擎的次数（只增在 [writeRemote] 里）。
+  int get writeCount => _writeCount;
+
+  /// @brief 启动引擎；开关关闭时是空操作。
+  ///
+  /// 启动失败只记日志并置 [failed]（随后 [onUnavailable] 通知页面回退），
+  /// **不会**把异常抛给建连流程 —— 引擎坏了不应该连 SSH 都连不上。
+  Future<bool> start({required int cols, required int rows}) async {
+    if (!enabled || _endpoint != null) return active;
+    _failed = false;
+    try {
+      final endpoint = await _startEngine(cols, rows);
+      if (_disposed) {
+        endpoint.dispose();
+        return false;
+      }
+      final screen = TerminalScreenController();
+      _endpoint = endpoint;
+      _screen = screen;
+      _subscription = endpoint.patches.listen(
+        screen.applyPatch,
+        onError: (Object error) => _fail('补丁流中断：$error'),
+        onDone: () => _fail('补丁流结束'),
+      );
+      return true;
+    } catch (error) {
+      _fail('引擎启动失败：$error');
+      return false;
+    }
+  }
+
+  /// @brief 停止引擎并释放补丁订阅（断连 / 重连时用，可再次 [start]）。
+  Future<void> stop() async {
+    await _stopEndpoint();
+  }
+
+  /// @brief 标记不可用：打日志、回收引擎、通知页面回退旧 `TerminalView`。
+  void _fail(String reason) {
+    if (_failed) return;
+    _failed = true;
+    // 不能白屏：页面收到通知后会切回旧 `TerminalView`（至少是空屏 + 光标，
+    // 而不是一片没有画家的空白）。
+    debugPrint('[M3c] 新终端引擎不可用，回退旧 TerminalView：$reason');
+    unawaited(_stopEndpoint());
+    onUnavailable?.call();
+  }
+
+  /// @brief 停引擎（不改变 [failed]）。
+  Future<void> _stopEndpoint() async {
+    final subscription = _subscription;
+    _subscription = null;
+    final endpoint = _endpoint;
+    _endpoint = null;
+    _screen = null;
+    await subscription?.cancel();
+    endpoint?.dispose();
+  }
+
+  /// @brief 远端回显 → 引擎解析；引擎没在跑时返回 false（调用方走旧路径）。
+  bool writeRemote(String data) {
+    final endpoint = _endpoint;
+    if (!active || endpoint == null) return false;
+    _writeCount++;
+    endpoint.write(data);
+    return true;
+  }
+
+  /// @brief 尺寸变化 → 引擎重排（引擎侧自己丢弃退化尺寸）。
+  void resize(int cols, int rows) {
+    if (!active) return;
+    _endpoint?.resize(cols, rows);
+  }
+
+  /// @brief 滚动回看。
+  void scrollTo({required int fromLine, int count = 0}) {
+    if (!active) return;
+    _endpoint?.scrollTo(fromLine: fromLine, count: count);
+  }
+
+  /// @brief 回到实时跟随（底部）。
+  void scrollToBottom() {
+    if (!active) return;
+    _endpoint?.scrollToBottom();
+  }
+
+  /// @brief 本地输入 → **SSH 会话**。
+  ///
+  /// 这是本类唯一处理输入的方法，而且它碰不到引擎 —— M3c 最容易搞反的一条：
+  /// 按键必须发给 SSH，由远端回显回来；引擎只解析回显。
+  void sendInput(String data) {
+    if (data.isEmpty) return;
+    _sendToSession(data);
+  }
+
+  /// @brief 回收引擎与订阅。
+  Future<void> dispose() async {
+    _disposed = true;
+    onUnavailable = null;
+    await _stopEndpoint();
+  }
+
+  /// @brief 默认启动器：起一个真 isolate 的引擎。
+  static Future<TerminalEngineEndpoint> _startIsolate(
+    int cols,
+    int rows,
+  ) async => _IsolateEngineEndpoint(
+    await TerminalEngine.start(
+      cols: cols,
+      rows: rows,
+      maxLines: TerminalSessionController.scrollbackLines,
+    ),
+  );
+}
 
 /// @brief 会话所处的阶段。
 ///
@@ -147,7 +388,13 @@ class TerminalSessionController extends ChangeNotifier {
     this.onPasswordPrompt,
     this.portForwards = const <PortForward>[],
     this.onBell,
-  });
+  }) {
+    // 引擎挂了（启动失败 / 补丁流中断）要立刻通知页面切回旧 `TerminalView`。
+    _engineHost.onUnavailable = () {
+      if (_disposed) return;
+      notifyListeners();
+    };
+  }
 
   /// @brief 本会话对应的连接配置（地址、端口、昵称等）。
   final Connection connection;
@@ -217,6 +464,18 @@ class TerminalSessionController extends ChangeNotifier {
     onBell: _handleBell,
     onTitleChange: _handleTitleChange,
   );
+
+  /// @brief M3c：新终端引擎宿主（开关关闭时**不会**创建 isolate）。
+  ///
+  /// 远端输出只进引擎（UI 收脏行补丁），本地输入只进 SSH 会话 —— 见
+  /// [TerminalEngineHost] 的类文档。
+  late final TerminalEngineHost _engineHost = TerminalEngineHost(
+    enabled: newTerminal,
+    sendToSession: (data) => _session?.write(data),
+  );
+
+  /// @brief 是否已经销毁（销毁后引擎回调不能再 `notifyListeners`）。
+  bool _disposed = false;
 
   /// @brief 底层 SSH 会话，未连接或已断开时为 null。
   SshSession? _session;
@@ -314,6 +573,38 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 当前字号对应的原始设置值，用于设置页回显。
   int get fontSizeSetting => _fontSizeOverride ?? settings.terminalFontSize;
 
+  /// @brief 新终端引擎是否正在驱动画面（页面据此选渲染路径 / 回退）。
+  bool get newTerminalActive => _engineHost.active;
+
+  /// @brief 新终端引擎是否启用（编译期开关 [newTerminal]）。
+  bool get newTerminalEnabled => _engineHost.enabled;
+
+  /// @brief 引擎驱动的屏幕状态；引擎没在跑时为 null。
+  TerminalScreenController? get newTerminalScreen => _engineHost.screen;
+
+  /// @brief 引擎滚动回看：请求从绝对行号 [fromLine] 开始的历史窗口。
+  void scrollEngineTo({required int fromLine, int count = 0}) =>
+      _engineHost.scrollTo(fromLine: fromLine, count: count);
+
+  /// @brief 引擎滚动回看：回到实时跟随（底部）。
+  void scrollEngineToBottom() => _engineHost.scrollToBottom();
+
+  /// @brief 新引擎渲染路径下的尺寸同步（旧路径由 `TerminalView` 自己 resize）。
+  ///
+  /// 新路径没有 `TerminalView` 帮忙，行列数得由页面按网格算出来交给这里：
+  /// `terminal.resize` 会触发 [Terminal.onResize] → [_handleTerminalResize]，
+  /// 在那里把引擎与远端 PTY 一起同步（退化尺寸由引擎侧丢弃）。
+  void resizeFromLayout(
+    int cols,
+    int rows, {
+    int pixelWidth = 0,
+    int pixelHeight = 0,
+  }) {
+    if (cols < 1 || rows < 1) return;
+    if (cols == _columns && rows == _rows) return;
+    terminal.resize(cols, rows, pixelWidth, pixelHeight);
+  }
+
   /// @brief 传给 [Terminal] 的字体样式（字号与字体族）。
   TerminalStyle get textStyle => TerminalStyle(
         fontSize: fontSize,
@@ -362,6 +653,9 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // M3c：开关打开时先把引擎 isolate 起来（关闭时是空操作）。
+      // 启动失败只记日志并通知页面回退旧 `TerminalView`，**不影响建连**。
+      await _engineHost.start(cols: _columns, rows: _rows);
       DiagProbe.mark('ssh connect begin');
       // 页面附着与会话开始连接之间存在竞态：`SessionHost.acquire` 先构造控制器
       // （`connect()` 随即开始），`terminal_page` 之后才
@@ -551,13 +845,22 @@ class TerminalSessionController extends ChangeNotifier {
     final pending = _pendingOutput.toString();
     _pendingOutput.clear();
     if (pending.length <= _outputChunkSize) {
-      terminal.write(pending);
+      _writeRemote(pending);
       return;
     }
-    terminal.write(pending.substring(0, _outputChunkSize));
+    _writeRemote(pending.substring(0, _outputChunkSize));
     _pendingOutput.write(pending.substring(_outputChunkSize));
     _flushScheduled = true;
     Timer.run(_flushPendingOutput);
+  }
+
+  /// @brief 远端输出的一小块往哪写：新引擎（开关打开）或旧 [Terminal]。
+  ///
+  /// 这是 M3c 的数据流分叉点。引擎在跑时只进引擎，旧 `Terminal` 不再解析远端
+  /// 输出（否则 UI isolate 又要把解析成本背回来）；引擎没在跑时与原来一字不差。
+  void _writeRemote(String text) {
+    if (_engineHost.writeRemote(text)) return;
+    terminal.write(text);
   }
 
   /// @brief 终端要往远端发送数据。
@@ -581,7 +884,9 @@ class TerminalSessionController extends ChangeNotifier {
       }
     }
 
-    session.write(payload);
+    // 输入**只**发往 SSH 会话（引擎只解析远端回显）：`sendInput` 的实现里
+    // 根本没有引擎写入路径，搞反会让屏幕出现两份回显。
+    _engineHost.sendInput(payload);
   }
 
   /// @brief 字符 → 控制字符。
@@ -595,7 +900,10 @@ class TerminalSessionController extends ChangeNotifier {
     return null;
   }
 
-  /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
+  /// @brief 终端尺寸回调：记住新的列 / 行数，同步引擎与远端 PTY。
+  ///
+  /// 旧路径由 `TerminalView` 在布局里触发；新路径由页面算好网格后调
+  /// [resizeFromLayout] 触发，两条路最终都落到这里，所以引擎/PTY 都不会漏。
   void _handleTerminalResize(
     int width,
     int height,
@@ -604,6 +912,7 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
+    _engineHost.resize(width, height);
     _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
   }
 
@@ -781,12 +1090,21 @@ class TerminalSessionController extends ChangeNotifier {
   void sendText(String text) => _session?.write(text);
 
   /// @brief 取当前会话的可见文本，用于 "Copy (whole session)"。
-  String get bufferText => terminal.buffer.getText().trimRight();
+  ///
+  /// 新引擎路径下旧 `Terminal` 不再解析远端输出（缓冲是空的），所以从这里
+  /// 回落到引擎屏幕的可见窗口文本 —— 引擎协议目前只吐可见窗口，见风险说明。
+  String get bufferText {
+    final screen = _engineHost.screen;
+    if (screen != null) return screen.rows.join('\n').trimRight();
+    return terminal.buffer.getText().trimRight();
+  }
 
   /// @brief 回收会话资源：停端口转发、取消输出订阅、关闭 SSH 会话。
   Future<void> _teardown() async {
     // 先把泵里积压的尾巴写完再拆会话：否则断连时最后几帧的输出会丢。
     _outputPump.flushNow();
+    // 引擎跟着这条会话走：断连后重连要拿一块干净的屏幕，避免旧内容残留。
+    await _engineHost.stop();
     final forwardService = _forwardService;
     _forwardService = null;
     if (forwardService != null) {
@@ -806,15 +1124,19 @@ class TerminalSessionController extends ChangeNotifier {
   /// 只作用于本地终端模型，绝不把控制序列当输入发给远端 —— 否则远端 shell 的
   /// 行编辑缓冲里会残留 `ESC[H` 之类的垃圾（见 `terminal_page.dart` 的 clear 分支）。
   void clearScreen() {
-    terminal.write('\u001bc\u001b[2J\u001b[3J\u001b[H');
+    const sequence = '\u001bc\u001b[2J\u001b[3J\u001b[H';
+    // 新引擎路径下旧 Terminal 的缓冲是空的，清屏要发到引擎那边。
+    if (!_engineHost.writeRemote(sequence)) terminal.write(sequence);
     // 本地写入不经过输出泵，得自己通知一次重绘。
     outputTick.value++;
   }
 
-  /// @brief 释放控制器：先断开会话，再交给父类销毁通知机制。
+  /// @brief 释放控制器：先断开会话（含引擎 isolate），再交给父类销毁通知机制。
   @override
   Future<void> dispose() async {
+    _disposed = true;
     await _teardown();
+    await _engineHost.dispose();
     super.dispose();
   }
 }
