@@ -61,6 +61,7 @@ class ReflowOnSettleTerminal extends Terminal {
     this.startupDelay = const Duration(milliseconds: 320),
     this.keyboardDelay = const Duration(milliseconds: 520),
     this.rotationDelay,
+    this.rotationGrace = Duration.zero,
     this.minColumns = 20,
     this.minRows = 5,
   })  : _userOnResize = onResize,
@@ -95,6 +96,13 @@ class ReflowOnSettleTerminal extends Terminal {
   final Duration? rotationDelay;
 
   Duration get _rotationSettle => rotationDelay ?? settleDelay * 3;
+
+  /// 转屏落地后的"并窗"宽限期：真机上键盘会在转屏落地后 ~500ms 才回弹，
+  /// 这段时间里的高度变化并进同一次转屏（合计 1 个 window-change）。
+  ///
+  /// **默认 [Duration.zero]** = 不并窗（转屏落地立刻通知）。生产环境由终端页
+  /// 显式传入 700ms；默认零是为了不影响不关心窗口的调用方/测试的时序。
+  final Duration rotationGrace;
 
   /// 小于该列数视为旋转动画的中间态，直接忽略。
   final int minColumns;
@@ -298,6 +306,9 @@ class ReflowOnSettleTerminal extends Terminal {
       _resizing = true;
       _pendingWidth = newWidth;
       _pendingHeight = newHeight;
+      // 又转了一次：已经攒下的通知不能丢 —— 继续攒（远端只需要最新尺寸），
+      // 只把宽限期往后推，等真正安静下来用最终尺寸发 1 次。
+      if (_deferredNotify) _restartGrace();
       _settleTimer?.cancel();
       // 转屏几乎总会连带键盘高度变化（横屏键盘更高、键位条也换位置）。用比平时
       // 更长的防抖，让那次高度变化也落进**同一个** settle —— 真机 3109 的
@@ -356,18 +367,65 @@ class ReflowOnSettleTerminal extends Terminal {
     _keyboardWindowDeadline?.cancel();
     _keyboardWindowDeadline = null;
     _keyboardWindow = false;
+    _cancelGrace();
     _clearPending();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 转屏后的宽限期
+  // ---------------------------------------------------------------------------
+
+  /// 转屏落地后的一段"并窗"时间：期间的高度变化只应用网格，不单独发
+  /// `window-change`（合并到转屏那一次里）。
+  bool _inGrace = false;
+  bool _deferredNotify = false;
+  Timer? _graceTimer;
+
+  void _startGrace() {
+    _inGrace = true;
+    _deferredNotify = false;
+    _restartGrace();
+  }
+
+  void _restartGrace() {
+    _graceTimer?.cancel();
+    _graceTimer = Timer(rotationGrace, _endGrace);
+  }
+
+  void _endGrace() {
+    _graceTimer?.cancel();
+    _graceTimer = null;
+    if (!_inGrace) return;
+    _inGrace = false;
+    if (!_deferredNotify) return;
+    _deferredNotify = false;
+    if (kReflowDiag) {
+      debugPrint('REFLOW grace end -> notify '
+          'grid=${viewWidth}x$viewHeight');
+    }
+    _notifyPtyNow();
+  }
+
+  void _cancelGrace() {
+    _graceTimer?.cancel();
+    _graceTimer = null;
+    _inGrace = false;
+    _deferredNotify = false;
   }
 
   /// 测试用：跳过等待，立即让待生效尺寸落定。
   @visibleForTesting
   void flushPendingResize() {
-    if (!hasPendingResize) return;
-    if (_pendingWidth == viewWidth && _pendingHeight == viewHeight) {
-      _settleHeightOnly();
-    } else {
-      _applyPendingResize();
+    if (hasPendingResize) {
+      if (_pendingWidth == viewWidth && _pendingHeight == viewHeight) {
+        _settleHeightOnly();
+      } else {
+        _applyPendingResize();
+      }
     }
+    // 测试里"跳过等待"要把整个窗口一起关掉（含转屏宽限期），否则通知会挂在
+    // 定时器上；生产代码不会调用本方法。
+    _endGrace();
   }
 
   void _clearPending() {
@@ -404,6 +462,19 @@ class ReflowOnSettleTerminal extends Terminal {
       // 把这次尺寸留到键盘终值到齐时一起结算 → 一次动作一个 window-change。
       if (kReflowDiag) {
         debugPrint('REFLOW settle deferred (keyboard window) '
+            'grid=${viewWidth}x$viewHeight');
+      }
+      return;
+    }
+    if (_inGrace) {
+      // 转屏后的键盘回弹（真机 3110：落地后约 520ms 键盘才回来）。网格已经跟随
+      // （`_applyGridNow`），这里把这次尺寸并进**同一个**转屏窗口，宽限期结束时
+      // 统一补一次 window-change → 一次转屏始终 1 个。
+      _clearPending();
+      _deferredNotify = true;
+      _restartGrace();
+      if (kReflowDiag) {
+        debugPrint('REFLOW settle deferred (rotation grace) '
             'grid=${viewWidth}x$viewHeight');
       }
       return;
@@ -449,8 +520,17 @@ class ReflowOnSettleTerminal extends Terminal {
 
     _resizing = false;
     _appliedResizeCount++;
+    final wasStartup = !_startupDone;
     _markStartupSettled();
-    _notifyPtyNow();
+    if (wasStartup || rotationGrace <= Duration.zero) {
+      // 启动必须零延迟、零额外通知；没配宽限期时转屏落地立刻通知。
+      _notifyPtyNow();
+    } else {
+      // 转屏：先把通知压进宽限期（真机上键盘会在落地后 ~500ms 回弹，那次高度
+      // 变化也算进同一个动作），宽限期结束用**最终**尺寸只发 1 个 window-change。
+      _startGrace();
+      _deferredNotify = true;
+    }
 
     if (kReflowDiag) {
       _log('after');

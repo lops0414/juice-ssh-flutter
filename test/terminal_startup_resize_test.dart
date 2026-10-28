@@ -285,4 +285,35 @@ void main() {
     );
     expect(settled, isTrue);
   });
+
+  test('转屏落地后键盘回弹：window-change 合计仍只有 1 个', () async {
+    final pty = _PtyRecorder()..shellStarted = true;
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      keyboardDelay: _settle,
+      rotationGrace: const Duration(milliseconds: 150),
+      onResize: pty.record,
+    );
+    terminal.resize(51, 53);
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1);
+    pty.calls.clear();
+
+    // 转横屏：等它真落地（不走 flush，模拟真机时序）。
+    terminal.resize(106, 22);
+    await Future<void>.delayed(_settle * 4);
+    expect(pty.calls, isEmpty, reason: '转屏通知应压在宽限期里');
+
+    // 落地后键盘回弹（只有高度变）：网格立刻跟上，通知仍压在宽限期。
+    terminal.resize(106, 5);
+    expect(terminal.viewHeight, 5, reason: '网格必须立刻等于新高度');
+    expect(pty.calls, isEmpty, reason: '回弹不该单独发 window-change');
+
+    // 宽限期结束：用最终尺寸补 1 次。
+    await Future<void>.delayed(const Duration(milliseconds: 260));
+    expect(pty.calls.length, 1, reason: '一次转屏合计 1 个 window-change');
+    expect(pty.calls.last.sublist(0, 2), <int>[106, 5]);
+    expect(terminal.viewHeight, 5);
+  });
 }

@@ -19,7 +19,7 @@ const _settle = Duration(milliseconds: 30);
 
 /// @brief 等防抖到期（留足余量）。
 Future<void> _waitSettled() =>
-    Future<void>.delayed(const Duration(milliseconds: 120));
+    Future<void>.delayed(const Duration(milliseconds: 300));
 
 /// @brief 去掉所有空白后的文本：换行/补空格都被重排改写过，字符本身不该变。
 String _squash(String text) => text.replaceAll(RegExp(r'\s'), '');

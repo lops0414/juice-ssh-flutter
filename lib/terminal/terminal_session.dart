@@ -219,6 +219,9 @@ class TerminalSessionController extends ChangeNotifier {
     onResize: _handleTerminalResize,
     onBell: _handleBell,
     onTitleChange: _handleTitleChange,
+    // 转屏落地后留 700ms 并窗：真机上键盘会在落地后 ~500ms 才回弹，那次高度
+    // 变化也算进同一次转屏 → 一次转屏只发 1 个 window-change。
+    rotationGrace: const Duration(milliseconds: 700),
   );
 
   /// @brief 底层 SSH 会话，未连接或已断开时为 null。
