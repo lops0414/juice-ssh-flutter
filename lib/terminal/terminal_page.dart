@@ -26,6 +26,7 @@ import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
 import 'terminal_pickers.dart';
+import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
 import 'terminal_session.dart';
@@ -990,12 +991,35 @@ class _TerminalPageState extends State<TerminalPage> {
     );
 
     if (!mounted || choice == null || choice == 'cancel') return;
+
+    /// 立刻退出本页。
+    ///
+    /// 只在**同步栈**里调用：用户点的按钮已经让确认框消失，这一行决定终端页
+    /// 什么时候消失，任何 await 都不能排在它前面。
+    void popPage() {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    }
+
     if (choice == 'no') {
       // 原版 `BackgroundPrompt`：选「否」= 不保持后台 = 断连并回收会话。
+      //
+      // **顺序是硬要求**：先 pop 让页面在同一帧退出，清理扔到后台。
+      // 这里曾经写成 `await SessionHost.instance.close(...)` 之后才 pop：`close()`
+      // 要等 SSH 通道断开 + 会话/端口转发回收，`tree` 刷屏时这是几百毫秒级别的
+      // 活，用户在那一整段时间里盯着一个已经点掉确认框、却还没退出的终端页 ——
+      // 就是他说的「点击了『否』触发返回到主界面不是立即返回，阻塞」。
       _controller.removeListener(_onSessionChanged);
-      await SessionHost.instance.close(widget.connection.id);
+      dismissThenCleanup(
+        pop: popPage,
+        cleanup: () => SessionHost.instance.close(widget.connection.id),
+      );
+      return;
     }
-    if (mounted) Navigator.of(context).pop();
+
+    // 「是」= 保持会话在后台跑：本来就没有要清理的东西，直接退出。
+    // 这个分支在改动前后**完全一致**（历来就是同步 pop，没有 await 过任何东西）。
+    popPage();
   }
 
   // ---------------------------------------------------------- 构建 --
