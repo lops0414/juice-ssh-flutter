@@ -21,7 +21,8 @@ import 'package:xterm/xterm.dart';
 /// 比像素才露馅。
 void main() {
   testWidgets(
-    'TerminalScreenView 与 xterm TerminalView 逐像素一致（noScaling / linear(1.3)）',
+    'TerminalScreenView 与 xterm TerminalView 逐像素一致'
+    '（noScaling / linear(1.3) / linear(2.0)）',
     (tester) async {
       // 两组参数各跑一次：**同一个** scaler 必须同时喂给 xterm 侧与自绘侧。
       final ratios = <String, double>{};
@@ -49,23 +50,21 @@ void main() {
       }
       expect(errors.keys, isEmpty, reason: '有参数组没跑完：$errors');
 
-      // 两个断言：各自都必须 < 1%（**两组的门限相同**，不为 1.3 组放宽）。
-      expect(
-        ratios[_labelOf(TextScaler.noScaling)] ?? 1.0,
-        lessThan(0.01),
-        reason: '[noScaling] 与 xterm 的像素差异占比 ≥ 1%',
-      );
-      expect(
-        ratios[_labelOf(TextScaler.linear(1.3))] ?? 1.0,
-        lessThan(0.01),
-        reason: '[linear(1.3)] 与 xterm 的像素差异占比 ≥ 1%：'
-            '说明自绘侧的单元格宽/行高/基线没有跟着 textScaler 走',
-      );
+      // 三组断言门限**完全相同**（都是 < 1%）：2.0 组也不放宽。
+      for (final scaler in _scalers) {
+        final label = _labelOf(scaler);
+        expect(
+          ratios[label] ?? 1.0,
+          lessThan(0.01),
+          reason: '[$label] 与 xterm 的像素差异占比 ≥ 1%：'
+              '说明自绘侧的单元格宽/行高/基线没有跟着 textScaler 走',
+        );
+      }
     },
   );
 }
 
-/// @brief 至少覆盖"不缩放"与"系统字号 1.3 倍"两组。
+/// @brief 覆盖"不缩放"、"系统字号 1.3 倍"、"系统字号 2.0 倍"三组。
 ///
 /// 为什么必须参数化：系统字号 >1 时 xterm 的 `TerminalView` 会跟着放大
 /// （`terminal_view.dart:233`：`widget.textScaler ?? MediaQuery.textScalerOf(context)`），
@@ -74,6 +73,9 @@ void main() {
 const _scalers = <TextScaler>[
   TextScaler.noScaling,
   TextScaler.linear(1.3),
+  // 清单 8.5：2.0× 是辅助功能里的常见档位，格子几何跟着放大时最容易暴露
+  // "只按 fontSize 取整"这类偏差，所以同样用 1% 门限锁住。
+  TextScaler.linear(2.0),
 ];
 
 /// @brief 日志/断言里用的名字（不依赖 `TextScaler.toString()` 的实现细节）。

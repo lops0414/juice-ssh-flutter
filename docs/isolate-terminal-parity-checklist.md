@@ -21,8 +21,8 @@
 | 1.3 | 退格（`\x7f`） | 同上 | 同左 | ✅ | 同上（`onDelete`） |
 | 1.4 | 方向键 / Home / End | `escapeForLogicalKey` → CSI | 同一个 `escapeForLogicalKey` | ✅（映射层）／❓（新路径端到端） | `lib/terminal/escape_characters.dart` + `test/terminal_data_test.dart` 键值表；新路径 AVD 未注入实测 |
 | 1.5 | **Tab（0x09）** | 键位条 Tab → `handleKeyTag`；物理键靠 `Focus.onKeyEvent` | 页面级 `TerminalTabGuard`（`Shortcuts`+`Actions`，Tab/Shift+Tab 都翻 0x09）+ 接收器兜底 + 键位条 `KeyTag.tab` 显式 `_sendInput('\t')` | ✅ | `test/terminal/tab_key_test.dart` 7 项（含「焦点不在接收器上时 Tab 照样发 0x09，且不被焦点遍历搬走」「冻结回归：连按 30 次 Tab 后焦点与输入法连接都还在」）；AVD build 3096 注入 `keyevent 61` 后 `input text abc` 仍回显、输入法未断（`.research/tab3096_b.png`）。真实终端页（无 `DEMO_START`）待 AVD 复核 |
-| 1.6 | Ctrl 组合键（Ctrl+C/D/A/E…） | 键位条 `KeyTag.ctrl*` / 物理键 | 键位条走 `handleKeyTag`（只写旧 `Terminal`） | ❓ | 无新路径测试；键位条 Ctrl 分支仍是 `_controller.handleKeyTag(tag)` |
-| 1.7 | 中文 IME 组合态（拼音候选未上屏） | 旧 `Terminal` 收 composition | 接收器的 `updateEditingValue` 增量对比 | ❓ | `test/terminal_input_receiver_test.dart` 只覆盖整段文本增量，无「组合态中途 + 候选上屏」用例 |
+| 1.6 | Ctrl 组合键（Ctrl+C/D/A/E…） | 键位条 `KeyTag.ctrl*` / 物理键 | 新路径键位条全部经 `_sendInput`：`_onKeyTag` 在 `_newTerminalActive` 时走 `_handleEngineKeyTag` → `bytesForKeyTag(...)` → `_sendInput`；Ctrl/Alt 仍是一次性修饰（`controller.toggleCtrl/toggleAlt` + `clearModifiers`），不再写旧 `Terminal` | ✅ | `test/terminal/key_tag_input_test.dart` 7 项（方向/Home/End/PgUp/PgDn/Esc/Tab 无修饰逐字节对齐老路径；Ctrl 修饰位 `ESC[1;5A`、Alt `1;3`、Ctrl+Alt `1;7`；Fn 仍按 `terminal:type`；状态键不产输入；14 个真实 tag 无漏键）；`lib/terminal/key_tag_input.dart` |
+| 1.7 | 中文 IME 组合态（拼音候选未上屏） | 旧 `Terminal` 收 composition | 接收器的 `updateEditingValue` 增量对比（`composing` 非空即丢弃） | ✅ | `test/terminal/terminal_input_receiver_test.dart`「中文 IME 组合态：拼音 composing 期间一个字都不发，上屏后只发最终文本」（`ni` → `nihao` 两次 `composing: TextRange(2,4)/(2,7)` 期间 `sent` 为空，提交 `TextRange.empty` 后只有 `'你好'`，随后普通输入仍正常）；「组合态里硬件键被吞掉」断言方向键不变成 `\x1b[B` |
 
 ## 2. 回显时序（颜色 / 属性 / 光标单独变化也要出补丁）
 
@@ -42,7 +42,7 @@
 | 3.2 | **惯性甩动**（松手继续滚、会停、再按即停） | ✅ | `test/terminal_fling_test.dart` 7 项（越快越远 / 方向 / 衰减 / 按格高换算 / 会停 / 慢拖抬手就停 / 再按即停） |
 | 3.3 | 「回到底部」角标：真上翻才显示、点击生效且不抢焦点 | ✅ | `test/terminal_engine_demo_page_test.dart` 两项 + `test/terminal_fling_test.dart` |
 | 3.4 | 滚动时输入不阻塞（回看态写入照常解析） | ✅ | `test/terminal_scrollback_test.dart`「滚动中不阻塞输入」 |
-| 3.5 | 新路径**真实终端页**的滚动/惯性（非 demo 页） | ❓ | 只有 demo 页与引擎层测试；真实页 AVD 未复核 |
+| 3.5 | 新路径**真实终端页**的滚动/惯性（非 demo 页） | ❓（AVD 复核被浮层挡住，手势未生效） | 真实页（未设 `DEMO_START`）上 `input swipe 540 500 540 1300 120` 前后四张截图（`.research/p2/p2_scroll_before|mid|settled|returned.png`）逐像素差 **0.00%**：手势没落到终端上（首连教程浮层 + 弹窗 + 输入法占了下半屏），既没证明能滚，也没证明不能滚 |
 
 ## 4. 选择 / 复制
 
@@ -88,15 +88,15 @@
 
 | # | 行为 | 状态 | 证据 |
 |---|---|---|---|
-| 8.1 | 竖屏 → 横屏 → 竖屏内容不丢 | ❓（新路径）／✅（旧 `Terminal`） | `test/xterm_rotate_test.dart`、`test/xterm_rotate_refow_test.dart`、`test/xterm_resize_sequence_test.dart` 打的全是旧 `Terminal`；引擎 isolate 的 resize 只有 `test/terminal_engine_test.dart`「resize 会发整屏补丁，且退化尺寸被忽略」 |
-| 8.2 | 旋转后贴底、继续输入仍回显 | ❓ | 同上，旧的 ✅、新的无测试 |
+| 8.1 | 竖屏 → 横屏 → 竖屏内容不丢 | ❓（AVD 只证到「确实转了、转回来画面几乎一样」） | AVD build（`NEW_TERMINAL=true` + `AUTO_CONNECT=true` + `SEED_CONNECTION=juice@10.0.2.2:2222`）：`.research/p2/p2_portrait_typed.png` 1080x2400 → `.research/p2/p2_landscape.png` **2400x1080** → `.research/p2/p2_portrait_back.png` 1080x2400；转回竖屏与转屏前整屏像素差 **1.21%**（只差新敲的回显）。**但终端内容区被首连教程浮层 + 「让会话在后台继续跑」弹窗挡住**，所以「内容不丢」仍不能算证过 |
+| 8.2 | 旋转后贴底、继续输入仍回显 | ❓（输入这一半有证据，贴底没有） | 横屏下继续敲的字符真的到了服务端：`.research/sshd_rotate.log` 逐字节收到 `e c h o … \r`（`input text 'echo ROT_LANDSCAPE'` 发生在转屏之后）；转回竖屏再敲 `echo ROT_BACK` 同样有回显。但「贴底」要看终端最后一行，被浮层挡住，未证 |
 | 8.3 | 进页面自动弹键盘 + 点屏幕聚焦 | ✅ | `test/terminal/terminal_input_receiver_test.dart`、`test/terminal_engine_demo_page_test.dart`「进页面真的向输入法请求显示」 |
 | 8.4 | 字体 / `textScaler` 像素一致（0.000% / 0.136%） | ✅ | `docs/isolate-terminal-progress.md` M2c（noScaling 0/80000、linear 1.3× 109/80000）；`test/terminal_metrics_test.dart` |
-| 8.5 | 更高倍率（2.0×）`textScaler` | ❓ | 进度文档已列为已知缺口 |
+| 8.5 | 更高倍率（2.0×）`textScaler` | ✅ | `test/terminal_screen_parity_test.dart` 扩成三组、同一 1% 门限：noScaling **0.000%**（0/80000）、linear(1.3) **0.136%**（109/80000）、linear(2.0) **0.000%**（0/80000，14×5 格）—— 2.0 组不需要改 painter |
 
 ---
 
-## 结论：当前 ❌ 的条目
+## 结论：当前 ❌ 的条目（历史，已在第 9/10 节收敛）
 
 1. **4.6 整段会话复制**（`copy_whole_session` / 存 transcript / 分享 transcript）—— 新路径拿不到全量文本。
 2. **5.1 远端改标题**（`title`）。
@@ -126,3 +126,11 @@
 
 AVD 证据（build 3098，`NEW_TERMINAL=true DEMO_START=true`）：demo 页顶部诊断条
 `title=/bell=/mouse=/alt=` 在灌入 `ESC]0;MYTITLE BEL`、`BEL`、`ESC[?1000h` 后的变化，见 `.research/events3098_*.png`。
+## 10. 本轮收敛（1.6 / 1.7 / 8.5；AVD 部分）
+
+| # | 行为 | 新状态 | 证据 |
+|---|---|---|---|
+| 1.6 | 键位条功能键全部走 `_sendInput` | ✅ | `lib/terminal/key_tag_input.dart`（tag → 字节串，含 xterm 默认 keytab 的 Ctrl/Alt 修饰位）+ `terminal_page.dart` `_handleEngineKeyTag`（Ctrl/Alt 走 `controller.toggleCtrl/toggleAlt`，发完 `clearModifiers`）；`test/terminal/key_tag_input_test.dart` 7 项 |
+| 1.7 | 中文 IME 组合态 | ✅ | `test/terminal/terminal_input_receiver_test.dart` 两项（组合态零发送 / 提交只发最终文本 / 组合态硬件键被吞） |
+| 8.5 | 2.0× `textScaler` | ✅ | `test/terminal_screen_parity_test.dart` 三组同门限：noScaling 0.000% / 1.3 0.136% / 2.0 0.000%（不需改 painter） |
+| 8.1 / 8.2 / 3.5 | 真实页旋转 / 贴底 / 滚动 | ❓（逐条说明见上表） | 下次先点掉首连教程浮层（「Ok I've got it!」，约 `(760,1355)`）再复核；截图与 sshd 日志都在 `.research/p2/`、`.research/sshd_rotate.log` |
