@@ -60,6 +60,7 @@ class ReflowOnSettleTerminal extends Terminal {
     this.settleDelay = const Duration(milliseconds: 160),
     this.startupDelay = const Duration(milliseconds: 320),
     this.keyboardDelay = const Duration(milliseconds: 520),
+    this.rotationDelay,
     this.minColumns = 20,
     this.minRows = 5,
   })  : _userOnResize = onResize,
@@ -85,6 +86,15 @@ class ReflowOnSettleTerminal extends Terminal {
   /// 与 `applied #3` 相隔 477ms 就是这个）。这里用更长的合并窗口，把
   /// "键位条 + IME 动画"当成同一个 settle 周期。
   final Duration keyboardDelay;
+
+  /// 转屏的合并窗口：比 [settleDelay] 长，用来把"旋转 + 键盘高度变化"合并成
+  /// **一个** settle —— 一次转屏只允许 1 个 window-change。
+  ///
+  /// 不传时按 [settleDelay] 的 3 倍算（默认 160ms → 480ms）；测试里把
+  /// `settleDelay` 调小，这里自动跟着变小，不必逐处改。
+  final Duration? rotationDelay;
+
+  Duration get _rotationSettle => rotationDelay ?? settleDelay * 3;
 
   /// 小于该列数视为旋转动画的中间态，直接忽略。
   final int minColumns;
@@ -269,14 +279,31 @@ class ReflowOnSettleTerminal extends Terminal {
     _pixelWidth = pixelWidth;
     _pixelHeight = pixelHeight;
 
+    // 宽度还在等落地（转屏动画中）：只更新目标尺寸，别在**旧宽度**上白重排一次。
+    // 键盘高度变化也走这里 → 和转屏合并进同一个 settle。
+    if (_resizing) {
+      _pendingWidth = newWidth;
+      _pendingHeight = newHeight;
+      // 防抖重来：只有"静下来"一个合并窗口之后才算转屏动画结束。
+      _settleTimer?.cancel();
+      _settleTimer = Timer(
+        _startupDone ? _rotationSettle : startupDelay,
+        _applyPendingResize,
+      );
+      return;
+    }
+
     if (newWidth != viewWidth) {
       // 宽度变化（转屏）：要重新装箱，等动画停下再一次性做，避免 30 次 reflow。
       _resizing = true;
       _pendingWidth = newWidth;
       _pendingHeight = newHeight;
       _settleTimer?.cancel();
+      // 转屏几乎总会连带键盘高度变化（横屏键盘更高、键位条也换位置）。用比平时
+      // 更长的防抖，让那次高度变化也落进**同一个** settle —— 真机 3109 的
+      // "每次转屏 2 个 window-change"就是两次结算各发了一次。
       _settleTimer = Timer(
-        _startupDone ? settleDelay : startupDelay,
+        _startupDone ? _rotationSettle : startupDelay,
         _applyPendingResize,
       );
       return;

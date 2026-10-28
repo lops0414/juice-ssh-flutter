@@ -244,6 +244,33 @@ void main() {
     expect(pty.calls.last.sublist(0, 2), <int>[40, 10]);
   });
 
+  test('转屏 + 键盘高度变化合并成 1 个 window-change', () {
+    final pty = _PtyRecorder()..shellStarted = true;
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      keyboardDelay: _settle,
+      onResize: pty.record,
+    );
+    terminal.resize(51, 53);
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1);
+    pty.calls.clear();
+
+    // 转横屏：宽度变了 → 进合并窗口（不落地）。
+    terminal.resize(106, 22);
+    // 键盘跟着变高（横屏）：转屏还没落地，这次高度变化合并进同一个待生效尺寸。
+    terminal.resize(106, 5);
+    expect(pty.calls, isEmpty, reason: '合并窗口内不该结算 window-change');
+
+    // 窗口结束（兜底/落定）。
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1, reason: '一次转屏只许 1 个 window-change');
+    expect(pty.calls.last.sublist(0, 2), <int>[106, 5]);
+    expect(terminal.viewWidth, 106);
+    expect(terminal.viewHeight, 5);
+  });
+
   test('启动落定之后就不再等：waitForFirstSettle 立即返回 true', () async {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
