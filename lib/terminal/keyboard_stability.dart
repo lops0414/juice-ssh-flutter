@@ -143,6 +143,10 @@ class StableInsets extends StatefulWidget {
   /// 注入自己的实例（测试用）；不传则内部自建。
   final StableKeyboardInsets? controller;
 
+  /// 诊断用：**原生**（未稳定化）的 `viewInsets.bottom`，供页面把
+  /// "键位条底边 <= 键盘上沿（screenH - ime）"打进日志做证明。
+  static double debugRawInset = 0;
+
   @override
   State<StableInsets> createState() => _StableInsetsState();
 }
@@ -150,10 +154,6 @@ class StableInsets extends StatefulWidget {
 class _StableInsetsState extends State<StableInsets> {
   late final StableKeyboardInsets _insets =
       widget.controller ?? StableKeyboardInsets();
-
-  /// 诊断用：**原生**（未稳定化）的 `viewInsets.bottom`，供页面把
-  /// "键位条底边 <= 键盘上沿（screenH - ime）"打进日志做证明。
-  static double debugRawInset = 0;
 
   Size? _lastSize;
 
@@ -164,7 +164,7 @@ class _StableInsetsState extends State<StableInsets> {
     if (_lastSize != null && _lastSize != mq.size) _insets.reset();
     _lastSize = mq.size;
     final raw = mq.viewInsets.bottom;
-    debugRawInset = raw;
+    StableInsets.debugRawInset = raw;
     final effective = _insets.resolve(raw, onLearned: () {
       if (mounted) setState(() {});
     });
