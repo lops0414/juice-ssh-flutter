@@ -50,3 +50,16 @@
 - 任何"修好了"的结论必须附**可数证据**：次数、尺寸、毫秒数、逐帧序列、日志摘录、截图。
 - 禁止用间接指标代替目标指标（例：用 `scrollOffset == 0` 证明没有视觉跳动）。
 - 未在真机验证的结论必须标注**未验证**，不得表述为已修复。
+
+## 8. worktree 构建纪律（血泪）
+
+- **不要在 worktree 里跑 `flutter clean`**。它会删掉 `.flutter-plugins-dependencies`，而本机 `flutter pub get`
+  因未开 Windows Developer Mode（symlink 支持）会失败 → 插件清单缺失 → App 启动即
+  `MissingPluginException(No implementation found for method getDatabasesPath on channel com.tekartik.sqflite)` 白屏。
+  救急办法：从主仓 `D:\contribute\juice-ssh-flutter` 复制 `.flutter-plugins-dependencies` 与
+  `.dart_tool\package_config.json` 到 worktree，再 `flutter build`。
+- **`android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java`（及 `.bak`）绝不能提交**，
+  它会出现在源码目录；每次构建后删掉或加进 `.gitignore`。残留会顶掉 Gradle 生成的注册类 → 同样白屏崩溃。
+- 独立 worktree 缺 `android/key.properties` 与 `android/app/juice-release.jks` 时会变成 debug 签名，
+  覆盖安装会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；从主仓只读拷贝、不要提交。
+- 终端页有 FLAG_SECURE 类保护：**`adb screencap` 抓终端页永远是黑的**，验证只能靠日志。主界面/设置页截图正常。
