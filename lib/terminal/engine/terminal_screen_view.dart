@@ -5,6 +5,7 @@ import 'package:xterm/xterm.dart';
 import '../../debug/input_diag.dart';
 import 'terminal_cell.dart';
 import 'terminal_engine.dart';
+import 'terminal_row_picture_cache.dart';
 import 'terminal_selection.dart';
 
 /// @brief 终端可见屏幕的状态：只由引擎发来的 [ScreenPatch] 驱动。
@@ -744,19 +745,50 @@ class _ScreenPainter extends CustomPainter {
     final cellHeight = metrics.cellHeight;
     if (!metrics.isValid) return;
 
+    // 逐行缓存：只有"这一帧真变了的行"才重新排版 + 重录绘制指令。
+    // 判读依据见 `terminal_row_picture_cache.dart` 的头注释（真机日志里
+    // `heavy` 占 58%–87%、单帧最长 25ms，而 `hb` 并没有长间隔 —— 慢在每帧的活，
+    // 不是线程被堵）。
+    final cache = TerminalRowPictureCache.of(counters);
+    final signature = Object.hash(
+      cellWidth,
+      cellHeight,
+      cols,
+      rows.length,
+      padding.left,
+      padding.top,
+      scaledFontSize,
+      fontFamily,
+      theme.background,
+      theme.foreground,
+      theme.selection,
+      theme.cursor,
+    );
     for (var y = 0; y < rows.length; y++) {
       final line = y < cellRows.length ? cellRows[y] : null;
       final hasCells =
           line != null && line.length >= cols * TerminalCell.intsPerCell;
       final selected = _selectionRange(y, hasCells ? line : null);
-      if (hasCells) {
-        _paintCellRow(canvas, line, y, cellWidth, cellHeight, selected);
-      } else {
-        if (selected != null) {
-          _paintSelection(canvas, selected, y, cellWidth, cellHeight);
-        }
-        _paintTextRow(canvas, rows[y], y, cellWidth, cellHeight);
-      }
+      final cellRow = hasCells ? line : null;
+      final picture = cache.obtain(
+        y: y,
+        text: rows[y],
+        cells: cellRow,
+        selectionStart: selected?.start ?? -1,
+        selectionEnd: selected?.end ?? -1,
+        signature: signature,
+        paint: (Canvas rowCanvas) {
+          if (cellRow != null) {
+            _paintCellRow(rowCanvas, cellRow, y, cellWidth, cellHeight, selected);
+          } else {
+            if (selected != null) {
+              _paintSelection(rowCanvas, selected, y, cellWidth, cellHeight);
+            }
+            _paintTextRow(rowCanvas, rows[y], y, cellWidth, cellHeight);
+          }
+        },
+      );
+      canvas.drawPicture(picture);
     }
 
     // 光标：方块，半透明底色 + 取反边框。
