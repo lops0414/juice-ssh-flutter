@@ -1,3 +1,23 @@
+import 'package:flutter/services.dart';
+
+/// @brief 把一次「逻辑按键」翻译成要发给终端的转义序列。
+///
+/// 返回 `null` 表示这个键不归这里管（可打印字符由输入法的文本通道送来）。
+/// 与隔离引擎 demo 页里的同名函数是同一份映射（验证页保留自己的副本）。
+String? escapeForLogicalKey(LogicalKeyboardKey key) {
+  if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+    return '\r';
+  }
+  if (key == LogicalKeyboardKey.backspace) return '\x7f';
+  if (key == LogicalKeyboardKey.arrowUp) return '\x1b[A';
+  if (key == LogicalKeyboardKey.arrowDown) return '\x1b[B';
+  if (key == LogicalKeyboardKey.arrowRight) return '\x1b[C';
+  if (key == LogicalKeyboardKey.arrowLeft) return '\x1b[D';
+  if (key == LogicalKeyboardKey.home) return '\x1b[H';
+  if (key == LogicalKeyboardKey.end) return '\x1b[F';
+  return null;
+}
+
 /// @brief F1–F12 的功能键转义序列。
 ///
 /// 严格照搬 `com/sonelli/ti0`（原始类名 `EscapeCharacters`）。

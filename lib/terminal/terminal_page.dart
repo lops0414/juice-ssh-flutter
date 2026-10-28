@@ -22,6 +22,7 @@ import '../widgets/keep_alive_dialog.dart';
 import '../widgets/juice_dialogs.dart';
 import '../widgets/juice_popup_menu.dart';
 import 'bell_notifications.dart';
+import 'engine/terminal_input_receiver.dart';
 import 'engine/terminal_screen_view.dart';
 import 'engine/terminal_selection.dart';
 import 'hardware_keys.dart';
@@ -131,7 +132,27 @@ class _TerminalPageState extends State<TerminalPage> {
   final TerminalController _terminalController = TerminalController();
 
   /// @brief 终端隐藏输入框的焦点节点（软键盘显隐靠它）。
+  ///
+  /// 只服务**旧路径**：旧路径的输入由 xterm `TerminalView` 内部消化
+  /// （`CustomTextEdit` 在焦点到达时自己 attach 文本输入客户端）。
   final FocusNode _terminalFocus = FocusNode();
+
+  /// @brief 新引擎路径的隐藏输入焦点（由 `TerminalInputReceiver` 持有连接）。
+  ///
+  /// 用户实测「键盘弹出来了、打字完全没反应」的根因就在这里：M3c 把真实终端页的
+  /// 渲染层换成自绘屏幕后不再有 `TerminalView`，`_terminalFocus` 于是没有可 attach
+  /// 的输入客户端 —— `dumpsys input_method` 里 `mServedInputConnection=null`，
+  /// 所有 `TextInput.show` 都是空转。这里给新路径补一份与旧路径同源的接收器。
+  final FocusNode _engineInputFocus =
+      FocusNode(debugLabel: 'engine-terminal-input');
+
+  /// @brief 新引擎路径的隐藏输入接收器（拿 State 直接 `showKeyboard()`）。
+  final GlobalKey<TerminalInputReceiverState> _engineInputKey =
+      GlobalKey<TerminalInputReceiverState>();
+
+  /// @brief 当前路径的隐藏输入焦点：两条路径共用同一套「抢焦点 → 弹键盘」调用链。
+  FocusNode get _activeInputFocus =>
+      _newTerminalActive ? _engineInputFocus : _terminalFocus;
 
   /// @brief `Toggle Keyboard` 键维护的软键盘显隐状态。
   ///
@@ -383,6 +404,7 @@ class _TerminalPageState extends State<TerminalPage> {
     HardwareKeys.setVolumeKeysActive(false);
     _terminalController.dispose();
     _terminalFocus.dispose();
+    _engineInputFocus.dispose();
     _terminalScroll.dispose();
     // 状态栏交还给应用配色。用 `JuiceFixedColors.primaryDarker`（#D5BA31）而不是
     // `Theme.of(context).primaryColor` —— 后者不是原版 `colorPrimaryDark` 的值，
@@ -580,7 +602,7 @@ class _TerminalPageState extends State<TerminalPage> {
     final visible = await JuiceSystemUi.isImeVisible() ?? _softKeyboardVisible;
     if (visible) {
       _softKeyboardVisible = false;
-      _terminalFocus.unfocus();
+      _activeInputFocus.unfocus();
       await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     } else {
       await _showSoftKeyboard();
@@ -713,7 +735,8 @@ class _TerminalPageState extends State<TerminalPage> {
     // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
     if (DiagProbe.noKeyboardFocus) return;
     _softKeyboardVisible = true;
-    _terminalFocus.requestFocus();
+    final FocusNode focus = _activeInputFocus;
+    focus.requestFocus();
     // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
     // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
     await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -721,18 +744,21 @@ class _TerminalPageState extends State<TerminalPage> {
     // 只 `requestFocus()` 不够：`TerminalView` 在连接期刚重建过，焦点节点可能仍是
     // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 键盘显示着、打字没反应。
     // 所以先 `unfocus()` 再 `requestFocus()`，强制走一次 attach，然后才要求显示输入法。
-    _terminalFocus.unfocus();
+    focus.unfocus();
     await Future<void>.delayed(const Duration(milliseconds: 60));
-    _terminalFocus.requestFocus();
+    focus.requestFocus();
     await Future<void>.delayed(const Duration(milliseconds: 120));
+    // 新路径的接收器在焦点到达时已 attach；这里再显式 show 一次（与 demo 页一致）。
+    _engineInputKey.currentState?.showKeyboard();
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
     // 用户实测：连上后键盘自动弹出，但这时**打字没反应**，点一下屏幕（重新触发焦点）
     // 就能打字了 —— 说明"弹出输入法"与"文本输入客户端真正挂上"之间存在时序差。
     // 这里在弹出之后再补一次 focus + show，等价于用户那一下点击，用户就不必再点。
     await Future<void>.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
-    _terminalFocus.requestFocus();
+    _activeInputFocus.requestFocus();
     await Future<void>.delayed(const Duration(milliseconds: 80));
+    _engineInputKey.currentState?.showKeyboard();
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
   }
 
@@ -1262,8 +1288,7 @@ class _TerminalPageState extends State<TerminalPage> {
     _swipeStartAt = event.timeStamp;
     _pressStartedAt = DateTime.now();
     // 新引擎路径的长按归 `TerminalScreenView` 的选区手势：这里不再排队上下文
-    // 菜单，否则两者会在 500ms 同时冒出来。菜单改由右上角的按钮打开
-    // （见 `_engineMenuChip`）—— 清屏/粘贴/片段仍然可达。
+    // 菜单，否则两者会在 500ms 同时冒出来（M3c 那个「⋮」按钮已按要求删除）。
     if (_newTerminalActive) {
       _longPressToken++;
       return;
@@ -1286,7 +1311,7 @@ class _TerminalPageState extends State<TerminalPage> {
       // 会被"轻点终端 = 切换弹出键盘"那条分支再吃一次（菜单背后键盘乱跳）。
       _longPressOrigin = null;
       // 长按期间别让这次按压把软键盘顶出来。
-      _terminalFocus.unfocus();
+      _activeInputFocus.unfocus();
       _showTerminalMenu(at: at);
     });
   }
@@ -1683,10 +1708,11 @@ class _TerminalPageState extends State<TerminalPage> {
             },
           ),
         ),
-        // 新引擎路径的浮层：回到底部角标 + 长按菜单入口（见 `_engineMenuChip`）。
+        // 新引擎路径的浮层：只剩「回到底部」角标。
+        // M3c 在这里还挂过一个右上角的「⋮」圆形按钮，用户实测看不出它是什么 ——
+        // 已按要求删除，不再自造没有文字标签的浮动按钮。
         if (_newTerminalActive) ...[
           Positioned(left: 8, top: 8, child: _engineScrollChip()),
-          Positioned(right: 8, top: 8, child: _engineMenuChip()),
         ],
         if (_controller.state == TerminalSessionState.closed)
           Positioned(
@@ -1702,6 +1728,17 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   // ------------------------------------------- 新终端引擎（M3c） --
+
+  /// @brief 新路径的硬件键/外接键盘：翻成转义序列直发 SSH（与旧路径一致）。
+  KeyEventResult _onEngineKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final String? bytes = escapeForLogicalKey(event.logicalKey);
+    if (bytes == null || bytes.isEmpty) return KeyEventResult.ignored;
+    _controller.sendText(bytes);
+    return KeyEventResult.handled;
+  }
 
   /// @brief 把网格尺寸同步给引擎（新路径没有 `TerminalView` 帮忙 resize）。
   ///
@@ -1729,27 +1766,42 @@ class _TerminalPageState extends State<TerminalPage> {
     final screen = _controller.newTerminalScreen;
     if (screen == null) return const SizedBox.expand();
     final style = _controller.textStyle;
-    return Listener(
-      // 与旧路径同名的裸指针层：轻点切键位条 / 水平滑动发按键仍然可用；
-      // 长按归 `TerminalScreenView` 的选区手势（旧路径的长按菜单见 `_engineMenuChip`）。
-      key: const ValueKey<String>('juice-engine-listener'),
-      onPointerDown: _onTerminalPointerDown,
-      onPointerMove: _onTerminalPointerMove,
-      onPointerUp: _onTerminalPointerUp,
-      onPointerCancel: _onTerminalPointerCancel,
-      child: TerminalScreenView(
-        key: const ValueKey<String>('juice-engine-screen'),
-        controller: screen,
-        theme: _controller.surfaceTheme,
-        fontFamily: style.fontFamily,
-        fontFamilyFallback: style.fontFamilyFallback,
-        fontSize: style.fontSize,
-        textScaler: MediaQuery.textScalerOf(context),
-        padding: _terminalViewPadding,
-        selection: _engineSelection,
-        onScrollLines: _engineScrollBy,
-        onSelectionChanged: _onEngineSelection,
-        onSelectionEnd: () => unawaited(_copyEngineSelection()),
+    return TerminalInputReceiver(
+      // 隐藏输入接收器：焦点一到就自己 `TextInput.attach` + `show`，与旧路径
+      // xterm `TerminalView` 内部那套（`CustomTextEdit`）是同一条链路。
+      // `tapToFocus` 让轻点屏幕也走这条链路：手势层是 translucent 的，长按选区与
+      // 竖向拖动照旧参与手势竞技场，只有真正赢下来的单击才弹键盘。
+      key: _engineInputKey,
+      focusNode: _engineInputFocus,
+      tapToFocus: true,
+      onInsert: (String text) => _controller.sendText(text.replaceAll('\n', '\r')),
+      onDelete: () => _controller.sendText('\x7f'),
+      onAction: (TextInputAction action) {
+        if (action == TextInputAction.done) _controller.sendText('\r');
+      },
+      onKeyEvent: _onEngineKeyEvent,
+      child: Listener(
+        // 与旧路径同名的裸指针层：轻点切键位条 / 水平滑动发按键仍然可用；
+        // 长按归 `TerminalScreenView` 的选区手势。
+        key: const ValueKey<String>('juice-engine-listener'),
+        onPointerDown: _onTerminalPointerDown,
+        onPointerMove: _onTerminalPointerMove,
+        onPointerUp: _onTerminalPointerUp,
+        onPointerCancel: _onTerminalPointerCancel,
+        child: TerminalScreenView(
+          key: const ValueKey<String>('juice-engine-screen'),
+          controller: screen,
+          theme: _controller.surfaceTheme,
+          fontFamily: style.fontFamily,
+          fontFamilyFallback: style.fontFamilyFallback,
+          fontSize: style.fontSize,
+          textScaler: MediaQuery.textScalerOf(context),
+          padding: _terminalViewPadding,
+          selection: _engineSelection,
+          onScrollLines: _engineScrollBy,
+          onSelectionChanged: _onEngineSelection,
+          onSelectionEnd: () => unawaited(_copyEngineSelection()),
+        ),
       ),
     );
   }
@@ -1830,29 +1882,6 @@ class _TerminalPageState extends State<TerminalPage> {
     );
   }
 
-  /// @brief 新路径的长按菜单入口。
-  ///
-  /// 新路径的长按归选区手势了（原版语义就是长按选文本），所以"长按弹上下文菜单"
-  /// 在这个开关下换成右上角这个按钮 —— 清屏/粘贴/片段/转储仍然可达。
-  Widget _engineMenuChip() {
-    return GestureDetector(
-      key: const ValueKey<String>('juice-engine-menu'),
-      behavior: HitTestBehavior.opaque,
-      onTap: () => unawaited(_showTerminalMenu()),
-      child: Material(
-        color: const Color(0x99000000),
-        shape: const CircleBorder(),
-        child: Padding(
-          padding: const EdgeInsets.all(8),
-          child: Icon(
-            Icons.more_vert,
-            size: 18,
-            color: _controller.theme.foreground,
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 /// @brief 连接中的全屏画面，逐像素对齐原版（`Screenshot_2026-10-24-23-44-58`）。
