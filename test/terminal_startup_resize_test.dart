@@ -203,6 +203,47 @@ void main() {
     expect(terminal.viewportSettled, isTrue);
   });
 
+  test('尺寸没变就什么都不做：不发 window-change', () {
+    final pty = _PtyRecorder()..shellStarted = true;
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      keyboardDelay: _settle,
+      onResize: pty.record,
+    );
+    terminal.resize(51, 20);
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1);
+
+    // 键盘弹出又收起（同一个合并窗口内）：网格先变两次，最终尺寸与已通知的一致。
+    terminal.resize(51, 16);
+    terminal.resize(51, 20);
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1, reason: '尺寸回到原值不该再发 window-change');
+    expect(terminal.viewHeight, 20);
+  });
+
+  test('启动：shell 按预测尺寸建好后，首帧落定不再发 window-change', () {
+    final pty = _PtyRecorder()..shellStarted = true;
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      keyboardDelay: _settle,
+      onResize: pty.record,
+    );
+    // 会话层：shell 已经按 40x12 建好（预测值）。
+    terminal.markPtySize(40, 12);
+    terminal.resize(40, 12);
+    terminal.flushPendingResize();
+    expect(pty.calls, isEmpty, reason: '启动阶段应当 0 次 window-change');
+
+    // 之后真的变了才通知。
+    terminal.resize(40, 10);
+    terminal.flushPendingResize();
+    expect(pty.calls.length, 1);
+    expect(pty.calls.last.sublist(0, 2), <int>[40, 10]);
+  });
+
   test('启动落定之后就不再等：waitForFirstSettle 立即返回 true', () async {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,

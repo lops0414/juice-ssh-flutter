@@ -790,15 +790,20 @@ class _TerminalPageState extends State<TerminalPage> {
     // 一次用户动作只允许一次 `TextInput.show`：旧实现为了修"键盘弹着打不进字"，
     // 在首次 show 之后 600ms 又 requestFocus + show 一次，真机上就是键盘
     // "弹两次"（`mInputShown` false→true→false→true）。现在按时间窗 + 可见性去重。
+    //
+    // "键盘是否真的可见"必须用**原始** inset（`StableInsets.debugRawInset`）判断：
+    // 稳定化后的值在收起动画期间仍是缓存终值（>0），拿它判断会把"已收起"当成
+    // "还可见/不可见"判断反了，去重就失效（真机 3107 `kbdshow n=2` 即此）。
+    final imeVisible = StableInsets.debugRawInset > 0;
     if (!_kbdShowGuard.allow(
-      alreadyVisible: _softKeyboardVisible &&
-          MediaQuery.viewInsetsOf(context).bottom > 0,
+      alreadyVisible: _softKeyboardVisible && imeVisible,
     )) {
       if (kReflowDiag) {
         // 用 `print` 而不是 `debugPrint`：后者是节流的（约 12KB/s），真机上这条
         // 打点会被前面的诊断行挤掉而**完全看不到**。
         // ignore: avoid_print
-        print('REFLOW kbdshow skipped n=${_kbdShowGuard.count}');
+        print('REFLOW kbdshow skipped n=${_kbdShowGuard.count} '
+            'reason=${imeVisible ? 'already-visible' : 'recent'}');
       }
       return;
     }

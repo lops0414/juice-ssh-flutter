@@ -174,4 +174,11 @@ class _StableInsetsState extends State<StableInsets> {
       child: widget.child,
     );
   }
+
+  @override
+  void dispose() {
+    // 别把"学习键盘高度"的定时器留到树被销毁之后（测试里会报挂起的定时器）。
+    _insets.reset();
+    super.dispose();
+  }
 }

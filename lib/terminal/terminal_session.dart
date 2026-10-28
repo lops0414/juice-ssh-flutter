@@ -448,6 +448,9 @@ class TerminalSessionController extends ChangeNotifier {
         mdnsAddress: MdnsResolver.lookupCached(connection.address),
       );
       DiagProbe.mark('ssh connect returned');
+      // shell 就是按这个预测尺寸建的：告诉终端"PTY 已经是这个尺寸"，
+      // 首帧落定若与预测一致就不再发 window-change（启动阶段 0 次）。
+      terminal.markPtySize(_columns, _rows);
       if (kReflowDiag) {
         final started = _connectStartedAt;
         final ms = started == null ? -1 : DateTime.now().difference(started).inMilliseconds;

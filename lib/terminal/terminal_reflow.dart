@@ -135,6 +135,20 @@ class ReflowOnSettleTerminal extends Terminal {
   int? _pixelWidth;
   int? _pixelHeight;
 
+  /// 上一次真正通知给 PTY 的行列数（用于"尺寸没变就什么都不做"）。
+  int? _lastNotifiedWidth;
+  int? _lastNotifiedHeight;
+
+  /// 告诉终端"远端 PTY 当前就是这个尺寸"（建 shell 时用预测尺寸创建后调用）。
+  ///
+  /// 这样首帧落定如果与预测一致，就不会再发一次 `window-change` —— 启动阶段
+  /// 真正 0 次。
+  void markPtySize(int columns, int rows) {
+    if (columns < minColumns || rows < minRows) return;
+    _lastNotifiedWidth = columns;
+    _lastNotifiedHeight = rows;
+  }
+
   /// xterm 每次 resize 都会调到这里；键盘动画期间只改网格、不发 PTY。
   void _handleRawResize(int width, int height, int pixelWidth, int pixelHeight) {
     if (_mutePty) return;
@@ -143,9 +157,21 @@ class ReflowOnSettleTerminal extends Terminal {
 
   /// 把"落定时"的网格尺寸通知给远端：行列数直接取当前网格，
   /// 因此 `grid == pty` 恒成立（不存在 24 → 48 这种翻倍）。
+  ///
+  /// **尺寸没变就什么都不做**：键盘弹出又收起、或动画中途回到原尺寸时，最终网格
+  /// 与上一次通知的一致 —— 再发 `window-change` 会让远端 zsh 白重绘一次
+  /// （真机 3107：每次点击 `wc` +2 而 `grid` 与 `pty` 完全相同）。
   void _notifyPtyNow() {
     final width = viewWidth;
     final height = viewHeight;
+    if (width == _lastNotifiedWidth && height == _lastNotifiedHeight) {
+      if (kReflowDiag) {
+        debugPrint('REFLOW skip-unchanged cols=$width rows=$height');
+      }
+      return;
+    }
+    _lastNotifiedWidth = width;
+    _lastNotifiedHeight = height;
     _userOnResize?.call(width, height, _pixelWidth ?? 0, _pixelHeight ?? 0);
     if (kReflowDiag) {
       debugPrint('REFLOW pty-notify #$_appliedResizeCount '
