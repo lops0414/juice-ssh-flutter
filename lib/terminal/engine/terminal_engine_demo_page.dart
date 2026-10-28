@@ -406,6 +406,15 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   /// （连着拖三格只滚一格）。这里记住"用户想要的位置"，每次都从它累加。
   int? _pendingStart;
 
+  /// @brief 引擎会话事件订阅（title / bell / mouseMode / 备用屏）。
+  StreamSubscription<EngineEvent>? _eventSub;
+
+  /// @brief 诊断条上的四个值（AVD 截图就是这几个字，见 [ _eventStrip ]）。
+  String _evTitle = '';
+  int _evBells = 0;
+  String _evMouse = 'none';
+  bool _evAlt = false;
+
   /// @brief 当前终端配色（与线上会话同一份主题构建逻辑）。
   ///
   /// 设置未初始化时（widget test / 独立调试入口）退回默认索引 2，
@@ -447,6 +456,8 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
       }
       _engine = engine;
       _sub = engine.patches.listen(_onPatch);
+      // 会话事件（清单 5.1–5.4）：引擎侧解析 OSC/BEL/鼠标模式/备用屏后经端口发来。
+      _eventSub = engine.events.listen(_onEvent);
       engine.write(_script());
       setState(() {});
     } catch (error) {
@@ -459,6 +470,27 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   void _sendToEngine(String bytes) {
     if (bytes.isEmpty) return;
     _engine?.write(bytes);
+  }
+
+  /// @brief 引擎会话事件 → 诊断条（title / 响铃次数 / 鼠标模式 / 备用屏）。
+  ///
+  /// 引擎侧只在**值变化**时发 title / mouseMode / 备用屏，所以这里不需要再去重；
+  /// 响铃是"发生"而非"值"，每响一次计数 +1（与用户看到的通知次数一致）。
+  void _onEvent(EngineEvent event) {
+    debugPrint('[m3c] event $event');
+    if (!mounted) return;
+    setState(() {
+      switch (event.kind) {
+        case EngineEvent.kindTitle:
+          _evTitle = event.text;
+        case EngineEvent.kindBell:
+          _evBells++;
+        case EngineEvent.kindMouseMode:
+          _evMouse = event.mouseMode.name;
+        case EngineEvent.kindInteractiveProgram:
+          _evAlt = event.interactive;
+      }
+    });
   }
 
   /// @brief 输入法提交的文本：换行统一翻成终端的 `\r`，再交给引擎。
@@ -660,6 +692,7 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
   @override
   void dispose() {
     unawaited(_sub?.cancel());
+    unawaited(_eventSub?.cancel());
     _engine?.dispose();
     _controller.dispose();
     _inputFocus.dispose();
@@ -694,6 +727,47 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
             style: const TextStyle(color: Colors.white, fontSize: 12),
           ),
         ),
+      ),
+    );
+  }
+
+  /// @brief 会话事件诊断条 + 三个灌入按钮（AVD 实测 5.1–5.4 的证据来源）。
+  ///
+  /// 每项只在**值变化**时才动（引擎侧去重）：连点「BEL」次数会涨，但 title=/mouse=
+  /// 不会重复变化 —— 截图能同时证明"值变了有事件"与"重复值不再发"（后者另有单测）。
+  Widget _eventStrip() {
+    return Container(
+      key: const ValueKey<String>('demo-events'),
+      color: const Color(0xFF202020),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              'title=$_evTitle bell=$_evBells mouse=$_evMouse alt=$_evAlt',
+              style: const TextStyle(color: Colors.white, fontSize: 11),
+            ),
+          ),
+          TextButton(
+            key: const ValueKey<String>('demo-inject-title'),
+            onPressed: _engine == null
+                ? null
+                : () => _sendToEngine('\x1b]0;MYTITLE\x07'),
+            child: const Text('OSC标题'),
+          ),
+          TextButton(
+            key: const ValueKey<String>('demo-inject-bell'),
+            onPressed: _engine == null ? null : () => _sendToEngine('\x07'),
+            child: const Text('BEL'),
+          ),
+          TextButton(
+            key: const ValueKey<String>('demo-inject-mouse'),
+            onPressed: _engine == null
+                ? null
+                : () => _sendToEngine('\x1b[?1000h'),
+            child: const Text('鼠标'),
+          ),
+        ],
       ),
     );
   }
@@ -746,6 +820,7 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
                         onKeyEvent: _onKeyEvent,
                         child: Column(
                           children: <Widget>[
+                            _eventStrip(),
                             Expanded(
                               child: TerminalScreenView(
                                 controller: _controller,

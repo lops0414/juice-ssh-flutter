@@ -14,6 +14,13 @@ class _FakeEndpoint implements TerminalEngineEndpoint {
   final StreamController<ScreenPatch> _patches =
       StreamController<ScreenPatch>.broadcast();
 
+  /// @brief 会话事件流（替身默认不发任何事件）。
+  final StreamController<EngineEvent> _events =
+      StreamController<EngineEvent>.broadcast();
+
+  /// @brief [wholeSessionText] 的返回值（测试可改）。
+  String wholeSessionTextResult = '';
+
   /// @brief 收到的远端输出（按顺序）。
   final List<String> writes = <String>[];
 
@@ -25,6 +32,12 @@ class _FakeEndpoint implements TerminalEngineEndpoint {
 
   @override
   Stream<ScreenPatch> get patches => _patches.stream;
+
+  @override
+  Stream<EngineEvent> get events => _events.stream;
+
+  @override
+  Future<String> wholeSessionText() async => wholeSessionTextResult;
 
   @override
   void write(String data) => writes.add(data);
@@ -42,6 +55,7 @@ class _FakeEndpoint implements TerminalEngineEndpoint {
   void dispose() {
     disposals++;
     unawaited(_patches.close());
+    unawaited(_events.close());
   }
 
   /// @brief 推一份补丁（模拟引擎 isolate 的回包）。

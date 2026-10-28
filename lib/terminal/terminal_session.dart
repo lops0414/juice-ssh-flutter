@@ -50,6 +50,12 @@ abstract class TerminalEngineEndpoint {
   /// @brief 滚动回看：回到实时跟随（底部）。
   void scrollToBottom();
 
+  /// @brief 会话事件流（title / bell / mouseMode / 交互式程序）。
+  Stream<EngineEvent> get events;
+
+  /// @brief 向引擎要整段 scrollback 文本（复制整段会话 / 存 transcript）。
+  Future<String> wholeSessionText();
+
   /// @brief 停止引擎（真机上是 kill isolate）。
   void dispose();
 }
@@ -77,6 +83,12 @@ class _IsolateEngineEndpoint implements TerminalEngineEndpoint {
 
   @override
   void scrollToBottom() => _engine.scrollToBottom();
+
+  @override
+  Stream<EngineEvent> get events => _engine.events;
+
+  @override
+  Future<String> wholeSessionText() => _engine.wholeSessionText();
 
   @override
   void dispose() => _engine.dispose();
@@ -122,6 +134,12 @@ class TerminalEngineHost {
 
   /// @brief 补丁订阅。
   StreamSubscription<ScreenPatch>? _subscription;
+
+  /// @brief 会话事件订阅。
+  StreamSubscription<EngineEvent>? _eventSubscription;
+
+  /// @brief 会话事件流（单订阅 + 缓存：页面订阅之前到达的初值事件不会丢）。
+  final StreamController<EngineEvent> _events = StreamController<EngineEvent>();
 
   /// @brief 补丁驱动的屏幕状态。
   TerminalScreenController? _screen;
@@ -169,6 +187,11 @@ class TerminalEngineHost {
         onError: (Object error) => _fail('补丁流中断：$error'),
         onDone: () => _fail('补丁流结束'),
       );
+      // 事件通道单独订阅：它断了不算引擎死（补丁流才决定画面），所以只忽略错误。
+      _eventSubscription = endpoint.events.listen(
+        _events.add,
+        onError: (Object _) {},
+      );
       return true;
     } catch (error) {
       _fail('引擎启动失败：$error');
@@ -195,11 +218,14 @@ class TerminalEngineHost {
   /// @brief 停引擎（不改变 [failed]）。
   Future<void> _stopEndpoint() async {
     final subscription = _subscription;
+    final eventSubscription = _eventSubscription;
     _subscription = null;
+    _eventSubscription = null;
     final endpoint = _endpoint;
     _endpoint = null;
     _screen = null;
     await subscription?.cancel();
+    await eventSubscription?.cancel();
     endpoint?.dispose();
   }
 
@@ -230,6 +256,16 @@ class TerminalEngineHost {
     _endpoint?.scrollToBottom();
   }
 
+  /// @brief 会话事件流（页面把它接到与老路径相同的那批消费点上）。
+  Stream<EngineEvent> get events => _events.stream;
+
+  /// @brief 整段 scrollback 文本（引擎没在跑时返回空串，调用方自己回退）。
+  Future<String> wholeSessionText() async {
+    final endpoint = _endpoint;
+    if (!active || endpoint == null) return '';
+    return endpoint.wholeSessionText();
+  }
+
   /// @brief 本地输入 → **SSH 会话**。
   ///
   /// 这是本类唯一处理输入的方法，而且它碰不到引擎 —— M3c 最容易搞反的一条：
@@ -244,6 +280,7 @@ class TerminalEngineHost {
     _disposed = true;
     onUnavailable = null;
     await _stopEndpoint();
+    unawaited(_events.close());
   }
 
   /// @brief 默认启动器：起一个真 isolate 的引擎。
@@ -332,7 +369,9 @@ class TerminalSessionController extends ChangeNotifier {
   /// 先把"滚动尾巴 + 本块"拼起来扫私有模式，再交给终端渲染。
   void _writeToTerminal(String data) {
     final window = _interactiveTail + data;
-    if (window.contains('\x1b[?')) {
+    // 新路径下这条启发式要让位给引擎事件：备用屏是 xterm 解析出来的事实，两条都
+    // 写会把 `interactiveProgram` 拖回正则猜测的结果。老路径（引擎没跑）一字不变。
+    if (!_engineHost.active && window.contains('\x1b[?')) {
       // 以窗口里**最后**一个匹配为准（第 282 轮记录的锐边：窗口尾巴里还留着上一个
       // `h` 时，`leaves && !enters` 会把紧随其后的 `l` 当成"又来了一个进入"，
       // 于是退出序列被漏掉、标志永远不复位）。
@@ -394,6 +433,12 @@ class TerminalSessionController extends ChangeNotifier {
       if (_disposed) return;
       notifyListeners();
     };
+    // 引擎 → 页面的会话回调通道（清单 5.1–5.4）：老路径这些回调挂在 `terminal`
+    // 上，新路径的远端输出只进 isolate，所以必须同样接住这一条。
+    _engineEventSub = _engineHost.events.listen(
+      _handleEngineEvent,
+      onError: (Object _) {},
+    );
   }
 
   /// @brief 本会话对应的连接配置（地址、端口、昵称等）。
@@ -476,6 +521,15 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief 是否已经销毁（销毁后引擎回调不能再 `notifyListeners`）。
   bool _disposed = false;
+
+  /// @brief 引擎会话事件订阅（新路径专用，构造时就挂上）。
+  StreamSubscription<EngineEvent>? _engineEventSub;
+
+  /// @brief 引擎当前的鼠标上报模式（老路径读 `terminal.mouseMode`）。
+  MouseMode _engineMouseMode = MouseMode.none;
+
+  /// @brief 引擎当前是否在备用屏（老路径读 `terminal.isUsingAltBuffer`）。
+  bool _engineAltScreen = false;
 
   /// @brief 底层 SSH 会话，未连接或已断开时为 null。
   SshSession? _session;
@@ -581,6 +635,19 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief 引擎驱动的屏幕状态；引擎没在跑时为 null。
   TerminalScreenController? get newTerminalScreen => _engineHost.screen;
+
+  /// @brief 当前鼠标上报模式（清单 5.3）。
+  ///
+  /// 新路径读引擎事件（旧 `Terminal` 根本没被喂）；老路径仍读 `terminal.mouseMode`，
+  /// 行为与改动前一字不差。
+  MouseMode get mouseMode =>
+      newTerminalActive ? _engineMouseMode : terminal.mouseMode;
+
+  /// @brief 是否在备用屏（清单 5.4）。
+  ///
+  /// 新路径读引擎事件（xterm 解析出来的**事实**）；老路径读旧 `Terminal`。
+  bool get usingAltScreen =>
+      newTerminalActive ? _engineAltScreen : terminal.isUsingAltBuffer;
 
   /// @brief 引擎滚动回看：请求从绝对行号 [fromLine] 开始的历史窗口。
   void scrollEngineTo({required int fromLine, int count = 0}) =>
@@ -937,6 +1004,33 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// @brief 引擎会话事件：分派到与老路径**完全相同**的消费点。
+  ///
+  /// 老路径是 xterm `Terminal` 直接回调 `_handleBell` / `_handleTitleChange`、
+  /// 页面直接读 `terminal.mouseMode` / `interactiveProgram`；新路径的远端输出只进
+  /// 引擎 isolate，事件从那边过端口来，这里再把它们落到同一批字段/通知器上。
+  void _handleEngineEvent(EngineEvent event) {
+    if (_disposed) return;
+    switch (event.kind) {
+      case EngineEvent.kindTitle:
+        _handleTitleChange(event.text);
+      case EngineEvent.kindBell:
+        _handleBell();
+      case EngineEvent.kindMouseMode:
+        if (_engineMouseMode == event.mouseMode) return;
+        _engineMouseMode = event.mouseMode;
+        // 手势语义（滚轮转发 / 禁止拖动）要在下一次构建前重算。
+        notifyListeners();
+      case EngineEvent.kindInteractiveProgram:
+        if (_engineAltScreen == event.interactive) return;
+        _engineAltScreen = event.interactive;
+        if (interactiveProgram.value != event.interactive) {
+          interactiveProgram.value = event.interactive;
+        }
+        notifyListeners();
+    }
+  }
+
   // ------------------------------------------------------------ 按键 --
 
   /// @brief 处理额外键行抛出的 tag。
@@ -1099,6 +1193,20 @@ class TerminalSessionController extends ChangeNotifier {
     return terminal.buffer.getText().trimRight();
   }
 
+  /// @brief 取整段会话文本（"Copy (whole session)" / 存 / 分享 transcript，清单 4.6）。
+  ///
+  /// 新路径必须问引擎要：local `Terminal` 的缓冲在 new 模式下**根本没被喂**，
+  /// 用 [bufferText] 只会拿到空或陈旧内容。请求走 requestId 的请求/响应，
+  /// 不把整段文本塞进每帧补丁。
+  Future<String> wholeSessionText() async {
+    if (!_engineHost.active) return terminal.buffer.getText().trimRight();
+    final text = await _engineHost.wholeSessionText();
+    if (text.isNotEmpty) return text.trimRight();
+    // 引擎没回（超时 / 正好在重连）：退回可见窗口，至少不是空字符串。
+    final screen = _engineHost.screen;
+    return (screen?.rows.join('\n') ?? '').trimRight();
+  }
+
   /// @brief 回收会话资源：停端口转发、取消输出订阅、关闭 SSH 会话。
   Future<void> _teardown() async {
     // 先把泵里积压的尾巴写完再拆会话：否则断连时最后几帧的输出会丢。
@@ -1135,6 +1243,8 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   Future<void> dispose() async {
     _disposed = true;
+    await _engineEventSub?.cancel();
+    _engineEventSub = null;
     await _teardown();
     await _engineHost.dispose();
     super.dispose();

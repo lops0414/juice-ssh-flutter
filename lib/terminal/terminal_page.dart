@@ -422,7 +422,10 @@ class _TerminalPageState extends State<TerminalPage> {
   bool get _newTerminalActive => _controller.newTerminalActive;
 
   /// @brief "Copy (whole session)" —— 整段回滚缓冲（10000 行）。
-  String get _wholeSession => _controller.bufferText;
+  ///
+  /// 新路径下旧 `Terminal` 的缓冲是空的（远端输出只进引擎 isolate），所以必须
+  /// 异步向引擎要整段文本（清单 4.6：requestId 请求/响应，不塞进每帧补丁）。
+  Future<String> get _wholeSession => _controller.wholeSessionText();
 
   /// @brief 新引擎当前可见窗口的文本（整窗复制 / 兜底用）。
   String get _engineScreenText {
@@ -877,7 +880,7 @@ class _TerminalPageState extends State<TerminalPage> {
           _beginScreenCopy();
         }
       case 'copy_session':
-        await _copyToClipboard(_wholeSession);
+        await _copyToClipboard(await _wholeSession);
       case 'paste':
         await _paste();
       case 'snippets':
@@ -993,7 +996,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 保存会话记录。文件名格式与原版一致：`<昵称>_yyyyMMddHHmmss.txt`。
   Future<void> _saveTranscript() async {
     final s = context.s;
-    final text = _wholeSession;
+    final text = await _wholeSession;
     if (text.isEmpty) return;
 
     final now = DateTime.now();
@@ -1016,7 +1019,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 用系统分享面板把整段会话记录发出去。
   Future<void> _shareTranscript() async {
     final s = context.s;
-    final text = _wholeSession;
+    final text = await _wholeSession;
     if (text.isEmpty) return;
     await SharePlus.instance.share(
       ShareParams(
@@ -1424,7 +1427,7 @@ class _TerminalPageState extends State<TerminalPage> {
     // "交互命令里不滚历史、但滑动仍有反应"的原版手感。
     if (!_selectingStart &&
         !_selectingEnd &&
-        _controller.terminal.mouseMode != MouseMode.none &&
+        _controller.mouseMode != MouseMode.none &&
         event.delta.dy != 0) {
       final size = _terminalLayoutSize;
       final terminal = _controller.terminal;
@@ -1735,9 +1738,9 @@ class _TerminalPageState extends State<TerminalPage> {
                     ]),
                     builder: (context, child) => ScrollConfiguration(
                       behavior: ScrollConfiguration.of(context).copyWith(
-                        dragDevices: (_controller.terminal.mouseMode !=
+                        dragDevices: (_controller.mouseMode !=
                                     MouseMode.none ||
-                                _controller.terminal.isUsingAltBuffer)
+                                _controller.usingAltScreen)
                             ? const {}
                             : null,
                       ),
@@ -1886,6 +1889,11 @@ class _TerminalPageState extends State<TerminalPage> {
   void _engineScrollBy(int lines) {
     final screen = _controller.newTerminalScreen;
     if (screen == null || lines == 0) return;
+    // 与老路径一致：鼠标上报模式下竖向拖动已转发成滚轮（`_onTerminalPointerMove`），
+    // 备用屏（htop/vim）本来就没有历史可翻 —— 两种都不再滚回滚缓冲。
+    if (_controller.mouseMode != MouseMode.none || _controller.usingAltScreen) {
+      return;
+    }
     final maxStart = screen.historyLines;
     final base = _enginePendingStart ?? screen.firstLine;
     final target = (base + lines).clamp(0, maxStart);
