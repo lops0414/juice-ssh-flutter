@@ -25,6 +25,7 @@ void main() {
     // 标题与按钮存在。
     expect(find.text('新终端引擎（实验）'), findsOneWidget);
     expect(find.text('灌 200KB'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('demo-flood')), findsOneWidget);
 
     // 自绘屏幕已挂上（引擎 isolate 是异步启动的，view 先渲染空屏）。
     expect(find.byType(TerminalScreenView), findsOneWidget);
@@ -35,8 +36,46 @@ void main() {
     await _pumpReady(tester);
   });
 
-  // 这个用例是本次缺陷的回归护栏：上一版只断言"接收器存在且 autofocus"，
+  // 本次缺陷回归：M3b 重排 Stack 后「灌 200KB」留在 AppBar actions 里，
+  // 宽屏 widget 测试（800×600）照样找得到，可窄屏真机上它被标题 + 「键盘」
+  // 挤到屏幕外 —— 用户实测"按钮丢了"。这里按真机尺寸（411×891）断言它整块
+  // 在屏幕内并且命中得到，而不是"存在于 widget 树、肉眼看不见"。
+  testWidgets('「灌 200KB」按钮在真机尺寸下完整可见、可点', (tester) async {
+    tester.view.physicalSize = const Size(411, 891);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      const MaterialApp(home: TerminalEngineDemoPage()),
+    );
+    await _pumpReady(tester);
+
+    final flood = find.byKey(const ValueKey<String>('demo-flood'));
+    expect(flood, findsOneWidget);
+
+    final rect = tester.getRect(flood);
+    expect(rect.left, greaterThanOrEqualTo(0));
+    expect(rect.top, greaterThanOrEqualTo(0));
+    expect(rect.right, lessThanOrEqualTo(411),
+        reason: '按钮右边缘不能超出屏幕（旧版就是被挤出右边）');
+    expect(rect.bottom, lessThanOrEqualTo(891));
+    expect(rect.width, greaterThan(40));
+    expect(rect.height, greaterThan(20));
+
+    // 中心点必须能被它自己命中：没被抢焦点层或角标层盖住。
+    expect(flood.hitTestable(), findsOneWidget);
+
+    // 并且不能再挂回 AppBar actions（那里正是被挤掉的地方）。
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: find.text('灌 200KB')),
+      findsNothing,
+    );
+  });
+
+
   // 于是隐藏的 1×1 TextField **在真机上根本没建立 TextInputConnection**
+  // 这个用例是本次缺陷的回归护栏：上一版只断言"接收器存在且 autofocus"，
   // （`dumpsys input_method` 里 `mServedInputConnection=null`）、键盘压根没弹出，
   // 测试却全绿。这里直接断言平台通道上真的发生了"建客户端 + 请求显示"。
   testWidgets('进页面真的向输入法请求显示（setClient + show）', (tester) async {

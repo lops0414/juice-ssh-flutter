@@ -587,7 +587,11 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
     if (!mounted) return;
     final inputText = inputMs < 0 ? '5s 内无补丁' : '${inputMs}ms';
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('灌 200KB：首帧补丁 ${floodMs}ms；洪峰中输入延迟 $inputText')),
+      SnackBar(
+        // 两个毫秒数是这个按钮存在的理由，必须留在屏幕上足够久（截图取证）。
+        content: Text('灌 200KB：首帧补丁 ${floodMs}ms；洪峰中输入延迟 $inputText'),
+        duration: const Duration(seconds: 6),
+      ),
     );
   }
 
@@ -707,10 +711,9 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
             onPressed: () => unawaited(_toggleKeyboard()),
             child: const Text('键盘'),
           ),
-          TextButton(
-            onPressed: _engine == null ? null : _flood,
-            child: const Text('灌 200KB'),
-          ),
+          // 「灌 200KB」不再放 AppBar：M3b 重排 Stack 时它被留在标题右侧，
+          // 窄屏上被常驻的「键盘」按钮挤掉，真机上肉眼直接看不见。
+          // 现在挪到画面右下角独立一层（`demo-flood`），见下面的 Stack。
         ],
       ),
       body: _error != null
@@ -773,6 +776,18 @@ class _TerminalEngineDemoPageState extends State<TerminalEngineDemoPage> {
                     ),
                   ),
                   Positioned(right: 8, top: 8, child: _copiedChip()),
+                  // 「灌 200KB」：M3b 重排 Stack 时被漏在 AppBar 里（窄屏上被
+                  // 标题/「键盘」挤没），用户实测"按钮不见了"。挪到右下角独立
+                  // 一层，命中区与角标同样独立，点击不会顺带抢焦点弹键盘。
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: DemoFloodButton(
+                      key: const ValueKey<String>('demo-flood'),
+                      enabled: _engine != null,
+                      onPressed: () => unawaited(_flood()),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -849,6 +864,47 @@ class DemoBackToBottomChip extends StatelessWidget {
               '↑ 已上翻 $offset 行 · 回到底部',
               style: const TextStyle(color: Colors.white, fontSize: 12),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// @brief 右下角的「灌 200KB」按钮（洪峰首帧 / 洪峰中输入延迟的唯一入口）。
+///
+/// 为什么搬出 AppBar：M3b 重排 [Stack] 之后，标题「新终端引擎（实验）」加上
+/// 常驻的「键盘」按钮已经吃满横排宽度，窄屏真机上这个按钮被挤出屏幕 ——
+/// 用户实测"按钮不见了"，而 widget 测试用的 800×600 画布却仍然测得到。
+/// 现在它是 [Stack] 的兄弟层：位置固定、命中区固定，截图里永远可见，
+/// 也不会和"点屏幕抢焦点"的外层手势打架。
+class DemoFloodButton extends StatelessWidget {
+  /// @brief 构造。
+  const DemoFloodButton({
+    super.key,
+    required this.onPressed,
+    this.enabled = true,
+  });
+
+  /// @brief 点一下：灌 200KB 并开始计时。
+  final VoidCallback onPressed;
+
+  /// @brief 引擎没起来时置灰（与原来 AppBar 里 `_engine == null` 的禁用一致）。
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: enabled ? const Color(0xCC1565C0) : const Color(0x66888888),
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: enabled ? onPressed : null,
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+          child: Text(
+            '灌 200KB',
+            style: TextStyle(color: Colors.white, fontSize: 13),
           ),
         ),
       ),
