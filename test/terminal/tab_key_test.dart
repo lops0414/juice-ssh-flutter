@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:juice_ssh_flutter/terminal/engine/terminal_input_receiver.dart';
 import 'package:juice_ssh_flutter/terminal/engine/terminal_screen_view.dart';
 import 'package:juice_ssh_flutter/terminal/escape_characters.dart';
+import 'package:juice_ssh_flutter/terminal/terminal_tab_guard.dart';
 import 'package:juice_ssh_flutter/terminal/terminal_themes.dart';
 
 /// Tab 键的回归护栏（真机两个缺陷，同一个根因）。
@@ -148,5 +149,99 @@ void main() {
     expect(state.hasInputConnection, isTrue,
         reason: '连接不能因为焦点变化被 _closeConnection() 断开');
     expect(tester.takeException(), isNull);
+  });
+
+  // ------------------------------- 页面级守卫（真机真正的拦截层）------------
+  //
+  // 上一版的拦截点在输入接收器的 `Focus.onKeyEvent` 上，组件测试全绿、真机
+  // 仍然冻结：焦点一旦不在接收器身上（键位条按钮 / 路由 FocusScope / 输入法
+  // 收走再还回来），Tab 就直接冒到 `WidgetsApp` 的默认 `Shortcuts`
+  // （Tab → `NextFocusIntent`），接收器的回调根本不会被调用。
+  // 线上改成用 `TerminalTabGuard` 包住整个终端页 —— 只要焦点还在本页子树里，
+  // 它就在焦点链上、比默认 Shortcuts 更近。
+
+  /// @brief 按线上终端页的装配方式挂树：守卫**在外**，接收器与一个可聚焦兄弟在内。
+  Future<void> pumpGuarded(
+    WidgetTester tester, {
+    required KeyEventResult Function(FocusNode node, KeyEvent event) onKeyEvent,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalTabGuard(
+          onTab: () => sent.add('\t'),
+          child: Scaffold(
+            body: Column(
+              children: <Widget>[
+                Expanded(
+                  child: TerminalInputReceiver(
+                    focusNode: focus,
+                    tapToFocus: true,
+                    onInsert: (String text) =>
+                        sent.add(text.replaceAll('\n', '\r')),
+                    onDelete: () => sent.add('\x7f'),
+                    onAction: (TextInputAction action) {
+                      if (action == TextInputAction.done) sent.add('\r');
+                    },
+                    onKeyEvent: onKeyEvent,
+                    child: TerminalScreenView(
+                      controller: screen,
+                      theme: JuiceTerminalThemes.build(2),
+                    ),
+                  ),
+                ),
+                Focus(
+                  focusNode: sibling,
+                  child: const SizedBox(width: 8, height: 8),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  testWidgets('焦点不在接收器上时 Tab 照样发 0x09，且不被焦点遍历搬走', (tester) async {
+    await pumpGuarded(
+      tester,
+      onKeyEvent: (FocusNode node, KeyEvent event) => KeyEventResult.ignored,
+    );
+    sibling.requestFocus();
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus, sibling,
+        reason: '前置条件：焦点在接收器之外的页面子控件上');
+    expect(focus.hasFocus, isFalse);
+    expect(sent, isEmpty);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+
+    expect(sent, <String>['\t'],
+        reason: '页面级守卫必须在焦点遍历之前把 Tab 翻成 0x09');
+    expect(FocusManager.instance.primaryFocus, sibling,
+        reason: '焦点被搬走 = 落到了默认 NextFocusIntent，真机就会冻结');
+    expect(sibling.hasFocus, isTrue);
+    expect(focus.hasFocus, isFalse, reason: '守卫不能顺手把焦点塞回接收器');
+  });
+
+  testWidgets('焦点在接收器上时守卫不重复发（一次按键恰好一个 \\t）', (tester) async {
+    await pumpGuarded(
+      tester,
+      onKeyEvent: (FocusNode node, KeyEvent event) {
+        final String? bytes = escapeForLogicalKey(event.logicalKey);
+        if (bytes == null || bytes.isEmpty) return KeyEventResult.ignored;
+        sent.add(bytes);
+        return KeyEventResult.handled;
+      },
+    );
+    await tester.tap(find.byType(TerminalScreenView));
+    await tester.pump();
+    expect(focus.hasFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+
+    expect(sent, <String>['\t'], reason: '接收器已发过，守卫不能再补一刀');
+    expect(focus.hasFocus, isTrue);
   });
 }
