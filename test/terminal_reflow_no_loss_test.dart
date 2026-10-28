@@ -219,13 +219,17 @@ void main() {
     ];
     for (final size in sequence) {
       terminal.resize(size[0], size[1]);
-      // 尺寸调整中：不改网格、不 reflow、不动缓冲区、不通知 PTY。
-      // 例外：动画中途回到当前尺寸（51x53）时什么都不用做，直接回到"完成"态。
-      final sameAsCurrent = size[0] == 51 && size[1] == 53;
-      expect(terminal.isResizing, sameAsCurrent ? isFalse : isTrue,
+      // 退化尺寸（高 < 5）直接忽略，不改变任何状态。
+      if (size[1] < 5) continue;
+      // 宽度不变（51）：软键盘式"网格立刻跟随盒子"，但**不结算**、不发 window-change；
+      // 宽度变化（106）：转屏式"尺寸调整中"，网格一动不动。
+      final widthChanged = size[0] != 51;
+      expect(terminal.isResizing, widthChanged,
           reason: '尺寸 ${size[0]}x${size[1]} 的状态不对');
-      expect(terminal.viewWidth, 51, reason: '中间尺寸被立刻应用了');
-      expect(terminal.viewHeight, 53);
+      expect(terminal.viewWidth, 51, reason: '网格宽度被提前改了');
+      if (widthChanged) {
+        expect(terminal.viewHeight, greaterThan(5));
+      }
       expect(_units(terminal), before, reason: '中间尺寸改动了缓冲区内容');
       expect(terminal.appliedResizeCount, resizeBefore,
           reason: '中间尺寸触发了一次 resize');

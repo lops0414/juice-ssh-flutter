@@ -184,9 +184,10 @@ void main() {
     ];
     for (final size in sequence) {
       terminal.resize(size[0], size[1]);
-      // 中间尺寸既不生效、也不动缓冲区、更不打扰远端 PTY。
+      if (size[1] < 5) continue; // 退化尺寸被整体忽略
+      // 宽度不变的中间尺寸（键盘式）网格会立刻跟随盒子；宽度变化的转屏尺寸不动网格。
+      // 两种情况下都**不结算**、不动缓冲区、不打扰远端 PTY。
       expect(terminal.viewWidth, 51, reason: '中间尺寸 ${size[0]}x${size[1]} 被立刻应用了');
-      expect(terminal.viewHeight, 53);
       expect(_squash(terminal.buffer.getText()), beforeText,
           reason: '中间尺寸 ${size[0]}x${size[1]} 改动了缓冲区内容');
       expect(pty.calls.length, 1, reason: '中间尺寸又给 PTY 发了一次 window-change');

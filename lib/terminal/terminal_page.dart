@@ -153,6 +153,12 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 才能对齐。
   final ScrollController _terminalScroll = ScrollController();
 
+  /// @brief 终端视图的 key：诊断要读它的全局矩形（`topLeft.dy`）。
+  ///
+  /// "键盘弹出时内容先抬升再回原位"这类跳动发生在**布局几何**上，滚动偏移一直
+  /// 是 0，只能靠逐帧的全局矩形看出来。
+  final GlobalKey _terminalViewKey = GlobalKey();
+
   /// @brief 用户当前是否贴在底部（没在翻历史）。
   ///
   /// 用户当前是否贴在底部（没在翻历史）。只有贴底时才在尺寸变化后重新贴底。
@@ -579,11 +585,19 @@ class _TerminalPageState extends State<TerminalPage> {
   void _logViewportLayout(ReflowOnSettleTerminal terminal, String tag) {
     final ime = MediaQuery.viewInsetsOf(context).bottom;
     final position = _terminalScroll.hasClients ? _terminalScroll.position : null;
+    // 几何证据：视图的全局矩形。"抬升再回位"只能在这里看出来 ——
+    // 滚动偏移全程是 0。
+    final box = _terminalViewKey.currentContext?.findRenderObject() as RenderBox?;
+    final topLeft = box?.localToGlobal(Offset.zero);
     debugPrint('REFLOW layout[$tag] '
         'grid=${terminal.viewWidth}x${terminal.viewHeight} '
         'pty=${terminal.viewWidth}x${terminal.viewHeight} '
+        'dy=${topLeft?.dy.toStringAsFixed(1)} '
+        'h=${box?.size.height.toStringAsFixed(1)} '
+        'w=${box?.size.width.toStringAsFixed(1)} '
         'lines=${terminal.buffer.lines.length} '
         'ime=${ime.toStringAsFixed(1)} '
+        'kbd=${ime > 0} '
         'scroll=${position?.pixels.toStringAsFixed(1)} '
         'max=${position?.maxScrollExtent.toStringAsFixed(1)} '
         'vp=${position?.viewportDimension.toStringAsFixed(1)} '
@@ -591,6 +605,7 @@ class _TerminalPageState extends State<TerminalPage> {
         'stuck=$_terminalStuckToBottom '
         'settled=${terminal.viewportSettled} '
         'applied=${terminal.appliedResizeCount} '
+        'gridResize=${terminal.gridResizeCount} '
         'startup=${terminal.startupResizeCount} '
         'wc=${_controller.windowChangeCount}');
   }
@@ -1646,6 +1661,7 @@ class _TerminalPageState extends State<TerminalPage> {
                       child: child!,
                     ),
                     child: TerminalView(
+                    key: _terminalViewKey,
                     _controller.terminal,
                     controller: _terminalController,
                     scrollController: _terminalScroll,

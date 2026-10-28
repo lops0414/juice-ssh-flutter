@@ -54,7 +54,7 @@ class ReflowOnSettleTerminal extends Terminal {
     super.maxLines,
     super.platform,
     super.onOutput,
-    super.onResize,
+    void Function(int, int, int, int)? onResize,
     super.onBell,
     super.onTitleChange,
     this.settleDelay = const Duration(milliseconds: 160),
@@ -62,7 +62,13 @@ class ReflowOnSettleTerminal extends Terminal {
     this.keyboardDelay = const Duration(milliseconds: 520),
     this.minColumns = 20,
     this.minRows = 5,
-  }) : super(reflowEnabled: false);
+  })  : _userOnResize = onResize,
+        super(reflowEnabled: false) {
+    // 远端 `window-change` 由我们自己决定什么时候发：xterm 的
+    // `Terminal.resize` 每次都会回调，键盘动画期间会回调十几次，这里先接住，
+    // 再由 [_notifyPtyNow] 在"落定"时统一通知一次。
+    onResize = _handleRawResize;
+  }
 
   /// 转屏（尺寸调整中）静默多久之后才真正生效。
   final Duration settleDelay;
@@ -89,8 +95,6 @@ class ReflowOnSettleTerminal extends Terminal {
   Timer? _settleTimer;
   int? _pendingWidth;
   int? _pendingHeight;
-  int? _pendingPixelWidth;
-  int? _pendingPixelHeight;
 
   /// 两状态模型的第二态"尺寸调整中"。为 true 时布局回调**只记录目标尺寸**：
   /// 不改网格、不 reflow、不给远端发 `window-change`。
@@ -108,6 +112,54 @@ class ReflowOnSettleTerminal extends Terminal {
   /// 启动阶段生效的 resize 次数（理想值 = 1，且发生在键盘动画之后）。
   int _startupResizeCount = 0;
 
+  /// 用户（会话层）的 resize 回调。
+  final void Function(int, int, int, int)? _userOnResize;
+
+  /// 为 true 时吞掉 xterm 的回调：网格已经变了，但还不该通知远端 PTY。
+  bool _mutePty = false;
+
+  /// 真正改过几次网格（键盘动画期间每帧一次）。
+  int _gridResizeCount = 0;
+
+  int? _pixelWidth;
+  int? _pixelHeight;
+
+  /// xterm 每次 resize 都会调到这里；键盘动画期间只改网格、不发 PTY。
+  void _handleRawResize(int width, int height, int pixelWidth, int pixelHeight) {
+    if (_mutePty) return;
+    _userOnResize?.call(width, height, pixelWidth, pixelHeight);
+  }
+
+  /// 把"落定时"的网格尺寸通知给远端：行列数直接取当前网格，
+  /// 因此 `grid == pty` 恒成立（不存在 24 → 48 这种翻倍）。
+  void _notifyPtyNow() {
+    final width = viewWidth;
+    final height = viewHeight;
+    _userOnResize?.call(width, height, _pixelWidth ?? 0, _pixelHeight ?? 0);
+    if (kReflowDiag) {
+      debugPrint('REFLOW pty-notify #$_appliedResizeCount '
+          'grid=${width}x$height pty=${width}x$height');
+    }
+  }
+
+  /// 首次落定：会话层正 `await waitForFirstSettle()`，好把 shell 通道直接按
+  /// 这个尺寸建立。
+  void _markStartupSettled() {
+    if (_startupDone) return;
+    _startupDone = true;
+    _startupResizeCount = _appliedResizeCount;
+    if (!_firstSettle.isCompleted) _firstSettle.complete();
+  }
+
+  /// 通知渲染层网格变了。
+  ///
+  /// `RenderTerminal` 是在 `performLayout()` 里调 `resize()` 的，此时同步
+  /// `notifyListeners()` 会让渲染对象在自己的布局过程中被标脏 —— debug 下直接
+  /// 断言失败（"A RenderTerminal was mutated in its own performLayout"），
+  /// release 下这次标脏会被丢掉、多画一帧旧网格。推到微任务之后：那一帧的
+  /// 布局/绘制已经结束。
+  void _notifyAfterLayout() => scheduleMicrotask(notifyListeners);
+
   final Completer<void> _firstSettle = Completer<void>();
 
   /// 是否有等待生效的尺寸。
@@ -118,6 +170,10 @@ class ReflowOnSettleTerminal extends Terminal {
 
   /// 真正生效过的 resize 次数，每次对应一个远端 `window-change`。
   int get appliedResizeCount => _appliedResizeCount;
+
+  /// 网格真正改过几次（键盘/键位条动画期间每帧一次：网格跟着盒子走，
+  /// 渲染层才不会自己贴底产生"抬升再回位"）。
+  int get gridResizeCount => _gridResizeCount;
 
   /// 布局层请求过多少次尺寸。一次转屏应当只有最后一次真正生效。
   int get requestedResizeCount => _requestedResizeCount;
@@ -161,45 +217,65 @@ class ReflowOnSettleTerminal extends Terminal {
     _requestedResizeCount++;
     if (kReflowDiag) {
       debugPrint('REFLOW request ${newWidth}x$newHeight '
-          '(now ${viewWidth}x$viewHeight, resizing=$_resizing)');
+          '(now ${viewWidth}x$viewHeight, resizing=$_resizing, '
+          'startup=$_startupDone)');
     }
 
     // 目标就是当前尺寸：什么都不用做（动画最后常常回到原尺寸）。
     if (newWidth == viewWidth && newHeight == viewHeight) {
       _clearPending();
       _resizing = false;
+      _markStartupSettled();
       return;
     }
 
-    // 进入"尺寸调整中"：只记录目标，绝不碰缓冲区 / PTY。动画停下后才由
-    // [_applyPendingResize] 做唯一的一次 resize。
-    _resizing = true;
+    _pixelWidth = pixelWidth;
+    _pixelHeight = pixelHeight;
+
+    if (newWidth != viewWidth) {
+      // 宽度变化（转屏）：要重新装箱，等动画停下再一次性做，避免 30 次 reflow。
+      _resizing = true;
+      _pendingWidth = newWidth;
+      _pendingHeight = newHeight;
+      _settleTimer?.cancel();
+      _settleTimer = Timer(
+        _startupDone ? settleDelay : startupDelay,
+        _applyPendingResize,
+      );
+      return;
+    }
+
+    // 只有高度变化（软键盘 / 键位条）：**网格立刻跟随**。
+    //
+    // 必须立刻跟：视图盒子已经被 Scaffold 让出键盘高度，而网格还是旧行数，
+    // xterm 的 `RenderTerminal` 会因 `buffer.height * cellHeight > 盒子高度` 自己
+    // 贴底渲染 —— 内容先整体抬起；等我们落定后把网格改小、`maxScrollExtent`
+    // 归零，内容又回到原位。真机上"抬升一次再刷回原位"就是这个双重效果，
+    // 而 `scroll` 一直是 0，因为抬升发生在渲染层而不是滚动偏移。
+    // 网格每帧跟随之后，盒子与网格始终一致，渲染层没有可滚动的余量。
+    // 代价只是每帧一次"只改高度"的重建（宽度不变 → 行对象原样装回，不拷贝 cell）。
+    _applyGridNow(newWidth, newHeight);
     _pendingWidth = newWidth;
     _pendingHeight = newHeight;
-    _pendingPixelWidth = pixelWidth;
-    _pendingPixelHeight = pixelHeight;
-
     _settleTimer?.cancel();
-    // 三段不同的静默窗口：
-    //  * 启动阶段（键位条 + IME 都在弹）：[startupDelay]；
-    //  * 仅高度变化（键盘起落）：[keyboardDelay]，把"键位条先出现、软键盘后出现"
-    //    合并成一次 settle；
-    //  * 宽度变化（转屏）：[settleDelay]，动画停下就立刻重排。
-    final heightOnly = newWidth == viewWidth;
-    final delay = !_startupDone
-        ? startupDelay
-        : (heightOnly ? keyboardDelay : settleDelay);
-    _settleTimer = Timer(delay, _applyPendingResize);
+    _settleTimer = Timer(
+      _startupDone ? keyboardDelay : startupDelay,
+      _settleHeightOnly,
+    );
   }
 
   /// 取消尚未生效的 resize（会话销毁时调用）。
   void cancelPendingResize() => _clearPending();
 
-  /// 测试用：跳过等待，立即让待生效尺寸生效。
+  /// 测试用：跳过等待，立即让待生效尺寸落定。
   @visibleForTesting
   void flushPendingResize() {
     if (!hasPendingResize) return;
-    _applyPendingResize();
+    if (_pendingWidth == viewWidth && _pendingHeight == viewHeight) {
+      _settleHeightOnly();
+    } else {
+      _applyPendingResize();
+    }
   }
 
   void _clearPending() {
@@ -207,10 +283,37 @@ class ReflowOnSettleTerminal extends Terminal {
     _settleTimer = null;
     _pendingWidth = null;
     _pendingHeight = null;
-    _pendingPixelWidth = null;
-    _pendingPixelHeight = null;
   }
 
+  /// 立刻把网格改成 [width] x [height]（只动本地，不发 PTY）。
+  void _applyGridNow(int width, int height) {
+    final rebuilt = _rebuildBuffer(width, height);
+    if (kReflowDiag) _log('before');
+    _mutePty = true;
+    try {
+      super.resize(width, height, _pixelWidth, _pixelHeight);
+    } finally {
+      _mutePty = false;
+    }
+    _gridResizeCount++;
+    if (rebuilt != null) _installBuffer(rebuilt);
+    _resizing = false;
+    if (kReflowDiag) _log('after');
+    _notifyAfterLayout();
+  }
+
+  /// 键盘 / 键位条合并窗口结束：只给远端发一次 `window-change`。
+  void _settleHeightOnly() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    if (!hasPendingResize) return;
+    _clearPending();
+    _appliedResizeCount++;
+    _markStartupSettled();
+    _notifyPtyNow();
+  }
+
+  /// 转屏动画结束：一次性重建 + 一次 `window-change`。
   void _applyPendingResize() {
     _settleTimer?.cancel();
     _settleTimer = null;
@@ -218,16 +321,11 @@ class ReflowOnSettleTerminal extends Terminal {
     final width = _pendingWidth;
     final height = _pendingHeight;
     if (width == null || height == null) return;
-
-    final pixelWidth = _pendingPixelWidth;
-    final pixelHeight = _pendingPixelHeight;
-    _pendingWidth = null;
-    _pendingHeight = null;
-    _pendingPixelWidth = null;
-    _pendingPixelHeight = null;
+    _clearPending();
 
     if (width == viewWidth && height == viewHeight) {
       _resizing = false;
+      _markStartupSettled();
       return;
     }
 
@@ -235,35 +333,33 @@ class ReflowOnSettleTerminal extends Terminal {
     final rebuilt = _rebuildBuffer(width, height);
     if (kReflowDiag) _log('before');
 
-    // 2. 唯一的一次 resize：PTY 的 window-change 在这里发出，行列数和滚屏边距
-    //    由它维护。它可能顺手 pop / truncate 缓冲，第 3 步会整体覆盖掉。
-    super.resize(width, height, pixelWidth, pixelHeight);
-    _appliedResizeCount++;
+    // 2. 一次性 resize：PTY 此刻**不**通知（`_mutePty`），等缓冲重建完再通知，
+    //    这样远端拿到的行列数永远等于最终网格。
+    _mutePty = true;
+    try {
+      super.resize(width, height, _pixelWidth, _pixelHeight);
+    } finally {
+      _mutePty = false;
+    }
+    _gridResizeCount++;
 
     // 3. 用快照重建缓冲，并把光标送回内容所在的位置。
     if (rebuilt != null) _installBuffer(rebuilt);
 
     _resizing = false;
-
-    // 启动阶段的第一次落定：会话层正 await 它，好把 shell 通道直接按这个尺寸
-    // 创建（PTY 与网格从第一帧起就一致 → 启动全过程零 window-change）。
-    final startup = !_startupDone;
-    if (startup) {
-      _startupDone = true;
-      _startupResizeCount++;
-      if (!_firstSettle.isCompleted) _firstSettle.complete();
-    }
+    _appliedResizeCount++;
+    _markStartupSettled();
+    _notifyPtyNow();
 
     if (kReflowDiag) {
       _log('after');
       debugPrint('REFLOW applied #$_appliedResizeCount '
-          '($_requestedResizeCount 次布局请求 → 1 次 resize / '
-          '1 个 window-change, startup=$startup/$_startupResizeCount)');
+          '($_requestedResizeCount 次布局请求, gridResize=$_gridResizeCount)');
     }
 
     // `Terminal.resize` 自己不通知监听者（只有 write 会），少了这一下渲染层在
     // 远端不出声时会一直停在旧网格上。
-    notifyListeners();
+    _notifyAfterLayout();
   }
 
   // ---------------------------------------------------------------------------
