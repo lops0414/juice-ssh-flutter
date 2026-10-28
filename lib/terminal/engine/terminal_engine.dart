@@ -268,8 +268,44 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   final commandPort = ReceivePort();
   bootstrap.readyPort.send(commandPort.sendPort);
 
-  // 上一次已发送的可见行，用于计算脏行。
-  var lastRows = <String>[];
+  // ------------------------------------------------- 脏行判定状态 --
+  //
+  // [lastCells] 存的是**上一次已经发出去**的整屏 cell，只用于算脏行。
+  // 补丁里带的永远是"emit 那一刻从缓冲区重新读出来"的内容；合并窗口只累积
+  // 一个 bool（`pendingDirty`），**不保留任何 cell 快照** —— 否则窗口开始那
+  // 一刻拍下的画面会在窗口结束时被当作新内容发出去（= 旧画面 + 新脏行索引）。
+  var lastCells = <Int32List>[];
+
+  // 上一次已发送的光标与窗口首行。光标**不在 cell 里**：左右方向键移动光标
+  // 时一个 cell 都没变，只比内容就会漏发，屏幕上的光标永远不动。
+  var lastCursorX = -1;
+  var lastCursorY = -1;
+  var lastStart = -1;
+
+  /// @brief 比 cell 用的每行 scratch（尺寸变化时重建；不跨 emit 保存内容）。
+  var rowScratch = <Int32List>[];
+
+  /// @brief 保证 scratch 覆盖 `rows × (cols*4)`。
+  List<Int32List> ensureScratch() {
+    final need = TerminalCell.rowLength(cols);
+    if (rowScratch.length != rows || rowScratch.first.length != need) {
+      rowScratch = List<Int32List>.generate(
+        rows,
+        (_) => Int32List(need),
+        growable: false,
+      );
+    }
+    return rowScratch;
+  }
+
+  /// @brief 两行 cell 是否逐项相同（含前景/背景/属性）。
+  bool sameCells(Int32List a, Int32List b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   // 回看锚点：`null` = 实时跟随底部（新输出会把窗口推着走）；
   // 非 null = 用户手动上翻到的**绝对起始行号**。滚动期间新输出照常解析，
@@ -359,42 +395,69 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
     final start = currentStart();
     final live = liveStart();
     final window = visibleLines(start);
-    final current = [for (final line in window) line?.getText() ?? ''];
-    var firstDirty = 0;
-    if (!full) {
-      firstDirty = current.length;
-      for (var i = 0; i < current.length; i++) {
-        if (i >= lastRows.length || lastRows[i] != current[i]) {
-          firstDirty = i;
-          break;
-        }
-      }
-      if (firstDirty == current.length) return; // 没有变化
-    }
-    lastRows = current;
+    final cursorX = terminal.buffer.cursorX;
+    // 回看历史时隐藏光标：真实光标在底部窗口里，画在历史画面上是错的。
+    final cursorY = start < live ? -1 : terminal.buffer.cursorY;
 
-    // 只为脏行铺 cell：一帧通常只有 1–2 行变化，不必整屏序列化。
-    // 每行一个 `Int32List`（`cols*4`），跨 isolate 走的是 TypedData 的
-    // 紧凑拷贝，不会像对象那样膨胀。
-    final dirtyCells = <Int32List>[];
-    for (var i = firstDirty; i < rows; i++) {
-      final row = Int32List(TerminalCell.rowLength(cols));
+    // ① 当场把整窗口 cell 铺进 scratch，再和"上一次已发送内容"**逐 cell** 比。
+    //
+    // 为什么不能只比 `getText()`：颜色/属性/反显变化时文本可能一个字节都不变
+    // （zsh-syntax-highlighting 把同一行从红改判成绿就是这种），只比文本会让
+    // 这种变化**一条补丁都发不出去**，屏幕就停在旧画面上 —— 用户实测的
+    // 「画面不更新 / 颜色是旧的」正是这个形态。
+    final scratch = ensureScratch();
+    var firstDirty = rows;
+    for (var i = 0; i < rows; i++) {
+      final buf = scratch[i];
       final line = window[i];
       if (line != null) {
-        fillCellRow(line, row, cols: cols, scratch: cellData);
+        fillCellRow(line, buf, cols: cols, scratch: cellData);
+      } else {
+        buf.fillRange(0, buf.length, 0);
       }
-      dirtyCells.add(row);
+      if (!full && i < firstDirty) {
+        final prev = i < lastCells.length ? lastCells[i] : null;
+        if (prev == null || !sameCells(prev, buf)) firstDirty = i;
+      }
     }
+    if (full) firstDirty = 0;
+
+    // 内容没变也还要看光标 / 窗口锚点：方向键移动光标、滚动回看都不改 cell，
+    // 但这些变化必须发给 UI，否则光标和回看首行就永远停在原地。
+    // 回看历史时光标是隐藏的（`cursorY == -1`），此时 `cursorX` 不影响画面。
+    final metaChanged =
+        cursorY != lastCursorY ||
+        (cursorY >= 0 && cursorX != lastCursorX) ||
+        start != lastStart;
+    if (!full && firstDirty == rows && !metaChanged) return; // 真的没变化
+
+    // ② 只在**真正 emit 的这一刻**把当前缓冲区内容拷出来发出去。
+    //    合并窗口里没有、也不允许有任何 cell 快照 —— 否则就是"旧画面 + 新脏行"。
+    if (lastCells.length != rows) {
+      lastCells = List<Int32List>.filled(rows, Int32List(0), growable: false);
+    }
+    final dirtyCells = <Int32List>[];
+    final dirtyText = <String>[];
+    for (var i = firstDirty; i < rows; i++) {
+      // 这份拷贝同时是"本次已发送内容"，只供下一次比对，之后不会再被改写。
+      final copy = Int32List.fromList(scratch[i]);
+      dirtyCells.add(copy);
+      lastCells[i] = copy;
+      dirtyText.add(window[i]?.getText() ?? '');
+    }
+
+    lastCursorX = cursorX;
+    lastCursorY = cursorY;
+    lastStart = start;
 
     bootstrap.patchPort.send(
       ScreenPatch(
         cols: cols,
         rows: rows,
-        cursorX: terminal.buffer.cursorX,
-        // 回看历史时隐藏光标：真实光标在底部窗口里，画在历史画面上是错的。
-        cursorY: start < live ? -1 : terminal.buffer.cursorY,
+        cursorX: cursorX,
+        cursorY: cursorY,
         firstDirtyRow: firstDirty,
-        dirtyRows: current.sublist(firstDirty),
+        dirtyRows: dirtyText,
         dirtyCells: dirtyCells,
         full: full,
         firstLine: start,
@@ -413,14 +476,17 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
       'seq',
       seq,
       'rows',
-      current.length - firstDirty,
+      rows - firstDirty,
       'full',
       full ? 1 : 0,
     ]);
     lastEmitMicros = emitClock.elapsedMicroseconds;
   }
 
-  /// @brief 把"屏幕变了"排进合并窗口；空闲时立刻发。
+  /// @brief 把"屏幕可能变了"排进合并窗口；空闲时立刻发。
+  ///
+  /// 窗口里**只累积一个 bool**（内容永远在 [emit] 里当场从缓冲区重读），
+  /// 所以合并只会少发几帧，不会把旧画面当新画面发出去。
   ///
   /// 必须定义在 [emit] 之后：Dart 的局部函数要在使用前声明。
   void scheduleEmit() {
