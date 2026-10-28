@@ -163,6 +163,85 @@ class TerminalGridMetrics {
   }
 }
 
+/// @brief 抬手速度低于它就不算"甩动"（逻辑像素/秒）。
+///
+/// 系统列表的 `kMinFlingVelocity` 是 50，对终端回看太敏感：慢慢拖到想停的
+/// 位置、手一抬就继续滑反而不好定位。400 大致是"故意甩一下"的下限，
+/// 慢拖（真机实测 ~200px/s）抬手立刻停住。
+const double kTerminalFlingMinVelocity = 400;
+
+/// @brief 「甩动」惯性：抬手后按初速度继续滚的那条像素位移曲线。
+///
+/// 用户实测缺陷：以前抬手（`onVerticalDragEnd`）只是把累加器清零，手指一离开
+/// 画面立刻定住 —— 快甩和慢拖滚的距离一模一样（"不能一滑非线性滚动"）。
+///
+/// 这里直接包 Flutter 的 [ClampingScrollSimulation]：Android 的粘性滚动用的
+/// 就是这套衰减（先快后慢、约 1 秒内停住），甩得越快滚得越远，松手不会"滑
+/// 到天涯"也不会"纹丝不动"。方向约定与 [TerminalScreenView.onScrollLines]
+/// 一致：**正像素 = 向底部（新内容）滚**，所以手指上滑对应正初速度。
+class TerminalFlingPhysics {
+  /// @brief 用抬手瞬间的竖直速度构造（像素/秒，正 = 向底部）。
+  TerminalFlingPhysics({
+    required this.velocity,
+    double friction = 0.015,
+  }) : simulation = ClampingScrollSimulation(
+          position: 0,
+          velocity: velocity,
+          friction: friction,
+        );
+
+  /// @brief 初速度（像素/秒，正 = 向底部）。
+  final double velocity;
+
+  /// @brief 底层的衰减曲线，UI 侧交给 `AnimationController.animateWith` 驱动。
+  final ClampingScrollSimulation simulation;
+
+  /// @brief 从抬手到 [elapsed] 累计走过的像素（带符号）。
+  double pixelsAt(Duration elapsed) =>
+      simulation.x(elapsed.inMicroseconds / Duration.microsecondsPerSecond);
+
+  /// @brief 惯性是否已经衰减到停住。
+  bool isDoneAt(Duration elapsed) =>
+      simulation.isDone(elapsed.inMicroseconds / Duration.microsecondsPerSecond);
+
+  /// @brief 按帧切成"行"增量 —— 与 UI 线程每帧做的事完全一致。
+  ///
+  /// 换算规则（像素 → 行、零头累积不丢格、衰减结束即停）是这次缺陷的核心，
+  /// 做成纯函数就能在单测里直接锁住，不用去截 UI 猜。
+  List<int> lineSteps({
+    required double cellHeight,
+    Duration frame = const Duration(milliseconds: 16),
+    int maxFrames = 240,
+  }) {
+    final steps = <int>[];
+    if (cellHeight <= 0 || maxFrames <= 0) return steps;
+    var carried = 0.0;
+    var previous = 0.0;
+    for (var i = 1; i <= maxFrames; i++) {
+      final elapsed = frame * i;
+      final pixels = pixelsAt(elapsed);
+      carried += pixels - previous;
+      previous = pixels;
+      final lines = (carried / cellHeight).truncate();
+      if (lines != 0) {
+        carried -= lines * cellHeight;
+        steps.add(lines);
+      }
+      if (isDoneAt(elapsed)) break;
+    }
+    return steps;
+  }
+
+  /// @brief [lineSteps] 的净行数：这次甩动最终多滚了几行（带符号）。
+  int totalLines({
+    required double cellHeight,
+    Duration frame = const Duration(milliseconds: 16),
+    int maxFrames = 240,
+  }) =>
+      lineSteps(cellHeight: cellHeight, frame: frame, maxFrames: maxFrames)
+          .fold<int>(0, (sum, lines) => sum + lines);
+}
+
 /// @brief 自绘终端屏幕：按"单元格网格"直接画，不经过 xterm 的 widget 层。
 ///
 /// 目的：解析在引擎 isolate，绘制只做一次「cell → 字形」映射，
@@ -249,9 +328,25 @@ class TerminalScreenView extends StatefulWidget {
   State<TerminalScreenView> createState() => _TerminalScreenViewState();
 }
 
-class _TerminalScreenViewState extends State<TerminalScreenView> {
+class _TerminalScreenViewState extends State<TerminalScreenView>
+    with SingleTickerProviderStateMixin {
   /// @brief 还没攒够一格高度的拖动像素（慢速拖动靠它累积成行）。
   double _dragPixels = 0;
+
+  /// @brief 惯性滚动的驱动：值 = 从抬手起累计滚过的像素（正 = 向底部）。
+  ///
+  /// 用 `unbounded` 是因为位移没有上下界（历史可能很长），曲线本身会停。
+  late final AnimationController _fling =
+      AnimationController.unbounded(vsync: this)..addListener(_onFlingTick);
+
+  /// @brief 上一帧惯性已经滚过的像素，用来算这一帧的增量。
+  double _flingPixels = 0;
+
+  /// @brief 惯性是否正在跑（重置 controller 的值时防止误发反向滚动）。
+  bool _flingActive = false;
+
+  /// @brief 惯性用的格子高度（抬手那一刻量到的，之后不跟着重建漂移）。
+  double _flingCellHeight = 0;
 
   /// @brief 本控件自己起的选区（父级没回填 [TerminalScreenView.selection] 时兜底）。
   ///
@@ -273,9 +368,15 @@ class _TerminalScreenViewState extends State<TerminalScreenView> {
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onVerticalDragStart: (_) => _dragPixels = 0,
+      // 手指一沾屏幕就掐掉上一次甩动的惯性（与系统列表一致）。
+      onVerticalDragDown: (_) => _stopFling(),
+      onVerticalDragStart: (_) {
+        _stopFling();
+        _dragPixels = 0;
+      },
       onVerticalDragUpdate: (details) => _onDrag(details, metrics),
-      onVerticalDragEnd: (_) => _dragPixels = 0,
+      onVerticalDragEnd: (details) => _onDragEnd(details, metrics),
+      onVerticalDragCancel: _stopFling,
       onLongPressStart: (details) => _onLongPressStart(details, metrics),
       onLongPressMoveUpdate: (details) => _onLongPressMove(details, metrics),
       onLongPressEnd: (_) => widget.onSelectionEnd?.call(),
@@ -318,6 +419,86 @@ class _TerminalScreenViewState extends State<TerminalScreenView> {
     if (steps == 0) return;
     _dragPixels -= steps * metrics.cellHeight;
     onScroll(steps);
+  }
+
+  /// @brief 抬手：按初速度决定是否继续滚（甩动惯性）。
+  ///
+  /// 过慢的抬手（连 [kMinFlingVelocity] 都没到）就是一次普通拖动，画面当场
+  /// 停住 —— 慢拖仍然是"移动多少滚多少"；只有真的甩起来才接着往下滚。
+  void _onDragEnd(DragEndDetails details, TerminalGridMetrics metrics) {
+    final onScroll = widget.onScrollLines;
+    if (onScroll == null || !metrics.isValid) {
+      _dragPixels = 0;
+      return;
+    }
+    // 方向与 `_onDrag` 一致：手指上滑（dy < 0）→ 正 = 向底部。
+    final velocity = -details.velocity.pixelsPerSecond.dy;
+    if (velocity.abs() < kTerminalFlingMinVelocity) {
+      _dragPixels = 0;
+      return;
+    }
+    _startFling(velocity, metrics.cellHeight);
+  }
+
+  /// @brief 起惯性：把 [TerminalFlingPhysics] 的衰减曲线交给 ticker 驱动。
+  void _startFling(double velocity, double cellHeight) {
+    if (cellHeight <= 0) return;
+    _stopFling();
+    final physics = TerminalFlingPhysics(velocity: velocity);
+    _flingCellHeight = cellHeight;
+    _flingPixels = 0;
+    // 先把 controller 归零再起动画：value 的变化会通知监听者，`_flingActive`
+    // 保证这一下不被当成"反方向滚回去"。
+    _fling.value = 0;
+    _flingActive = true;
+    _fling.animateWith(physics.simulation).orCancel.then<void>(
+      (_) {
+        _flingActive = false;
+      },
+      onError: (Object _) {
+        _flingActive = false;
+      },
+    );
+  }
+
+  /// @brief 惯性每帧：累计像素 → 这一帧多滚了几行，零头留着继续攒。
+  void _onFlingTick() {
+    if (!_flingActive) return;
+    final onScroll = widget.onScrollLines;
+    if (onScroll == null || _flingCellHeight <= 0) {
+      _stopFling();
+      return;
+    }
+    final pixels = _fling.value;
+    final delta = pixels - _flingPixels;
+    _flingPixels = pixels;
+    if (delta == 0) return;
+    _dragPixels += delta;
+    final steps = (_dragPixels / _flingCellHeight).truncate();
+    if (steps == 0) return;
+    _dragPixels -= steps * _flingCellHeight;
+    onScroll(steps);
+  }
+
+  /// @brief 停掉惯性（再次按屏、点一下、回调被撤掉）。
+  void _stopFling() {
+    if (!_flingActive) return;
+    _flingActive = false;
+    _fling.stop();
+    _flingPixels = 0;
+  }
+
+  @override
+  void didUpdateWidget(TerminalScreenView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 页面把 `onScrollLines` 撤掉（引擎未就绪/换屏）时不能再往旧回调发帧。
+    if (widget.onScrollLines == null) _stopFling();
+  }
+
+  @override
+  void dispose() {
+    _fling.dispose();
+    super.dispose();
   }
 
   /// @brief 长按按下：以落点格子为锚点新建选区。
