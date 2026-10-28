@@ -239,6 +239,15 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 当前终端列数，随 [Terminal] 的 resize 回调更新。
   int _columns = 80;
 
+  /// @brief 真正发给远端的 `window-change` 次数（诊断 / 回归用）。
+  ///
+  /// 启动阶段应当为 **0**：shell 通道在首次稳定布局之后才创建，PTY 直接按最终
+  /// 尺寸建立；此后一次转屏应当只 +1。
+  int _windowChangeCount = 0;
+
+  /// @brief 真正发给远端的 `window-change` 次数。
+  int get windowChangeCount => _windowChangeCount;
+
   /// @brief 初始行数。
   ///
   /// 原版 `initializeEmulator(80, 25)`，所以是 25 行而不是常见的 24。
@@ -396,6 +405,18 @@ class TerminalSessionController extends ChangeNotifier {
         _progress = message;
         appendLog(_logLine(message));
         notifyListeners();
+      }
+
+      // 启动阶段先冻结尺寸：进会话时 Hacker's Keyboard 键位条、手机软键盘会先后
+      // 把可视区改小几次。如果这时已经建好 shell，每一次变化都是一个
+      // `window-change`，远端 zsh 就重绘一次提示符 —— 真机上就是"多出来的
+      // 换行 / 重复提示符"。所以等第一次稳定布局落定（最多 600ms，后台会话没有
+      // 布局回调时超时兜底），再用这个最终尺寸建 shell：PTY 与网格从第一帧起
+      // 一致，启动全过程 0 个 window-change。
+      final settled = await terminal.waitForFirstSettle();
+      if (kReflowDiag) {
+        debugPrint('REFLOW startup settled=$settled cols=$_columns '
+            'rows=$_rows windowChanges=$_windowChangeCount');
       }
 
       final IsolateSshSession session;
@@ -611,7 +632,19 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
-    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    final session = _session;
+    if (session == null) {
+      // 启动阶段：shell 通道还没建，这一次落定会直接用来创建 PTY，
+      // 所以不算 window-change。
+      return;
+    }
+    _windowChangeCount++;
+    if (kReflowDiag) {
+      debugPrint('REFLOW window-change #$_windowChangeCount '
+          '${width}x$height');
+    }
+    session.resize(width, height,
+        pixelWidth: pixelWidth, pixelHeight: pixelHeight);
   }
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。

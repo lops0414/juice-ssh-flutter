@@ -58,12 +58,18 @@ class ReflowOnSettleTerminal extends Terminal {
     super.onBell,
     super.onTitleChange,
     this.settleDelay = const Duration(milliseconds: 160),
+    this.startupDelay = const Duration(milliseconds: 320),
     this.minColumns = 20,
     this.minRows = 5,
   }) : super(reflowEnabled: false);
 
-  /// 尺寸静默多久之后才真正生效。
+  /// 转屏（尺寸调整中）静默多久之后才真正生效。
   final Duration settleDelay;
+
+  /// 启动阶段（刚进会话、键位条 + 软键盘还在弹）静默多久才算稳定。
+  ///
+  /// 比 [settleDelay] 长：IME 动画大约 250ms，期间 `viewInsets` 一直在变。
+  final Duration startupDelay;
 
   /// 小于该列数视为旋转动画的中间态，直接忽略。
   final int minColumns;
@@ -87,6 +93,14 @@ class ReflowOnSettleTerminal extends Terminal {
   /// 布局层一共请求过多少次尺寸（转屏动画里约 30 次）。
   int _requestedResizeCount = 0;
 
+  /// 启动阶段是否已经落定（第一次稳定布局已生效）。
+  bool _startupDone = false;
+
+  /// 启动阶段生效的 resize 次数（理想值 = 1，且发生在键盘动画之后）。
+  int _startupResizeCount = 0;
+
+  final Completer<void> _firstSettle = Completer<void>();
+
   /// 是否有等待生效的尺寸。
   bool get hasPendingResize => _pendingWidth != null;
 
@@ -99,6 +113,36 @@ class ReflowOnSettleTerminal extends Terminal {
   /// 布局层请求过多少次尺寸。一次转屏应当只有最后一次真正生效。
   int get requestedResizeCount => _requestedResizeCount;
 
+  /// 启动阶段（进会话、键盘弹起期间）真正生效了几次 resize。
+  int get startupResizeCount => _startupResizeCount;
+
+  /// 启动阶段是否已经稳定。
+  bool get startupDone => _startupDone;
+
+  /// 视口是否已经落定：既没有正在生效的尺寸，也没有待生效的尺寸。
+  ///
+  /// 页面在布局结束后据此决定要不要"重新贴底"：键盘动画期间网格还是旧的，
+  /// 此时 `maxScrollExtent` 比真实值大，贴底会把内容整体抬起来、等 resize
+  /// 落定后又刷回去 —— 用户看到的"抬升一次再回原位"就是它。
+  bool get viewportSettled => !_resizing && !hasPendingResize;
+
+  /// 等第一次"稳定后的尺寸"生效（启动阶段用）。
+  ///
+  /// 会话层在建立 shell 通道之前 await 它，就能把 PTY 直接按最终尺寸创建 ——
+  /// 整个过程一个 `window-change` 都不发，远端 shell 不会多打提示符。
+  /// 后台会话没有任何布局回调，超时后返回 false，调用方用当前尺寸兜底。
+  Future<bool> waitForFirstSettle({
+    Duration timeout = const Duration(milliseconds: 600),
+  }) async {
+    if (_startupDone) return true;
+    try {
+      await _firstSettle.future.timeout(timeout);
+      return true;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
   @override
   void resize(int newWidth, int newHeight, [int? pixelWidth, int? pixelHeight]) {
     // 退化尺寸（转屏动画里会出现 106x1 这种）不参与任何计算：终端保持上一个
@@ -106,7 +150,7 @@ class ReflowOnSettleTerminal extends Terminal {
     if (newWidth < minColumns || newHeight < minRows) return;
 
     _requestedResizeCount++;
-    if (_kDiag) {
+    if (kReflowDiag) {
       debugPrint('REFLOW request ${newWidth}x$newHeight '
           '(now ${viewWidth}x$viewHeight, resizing=$_resizing)');
     }
@@ -127,7 +171,9 @@ class ReflowOnSettleTerminal extends Terminal {
     _pendingPixelHeight = pixelHeight;
 
     _settleTimer?.cancel();
-    _settleTimer = Timer(settleDelay, _applyPendingResize);
+    // 启动阶段（键盘还在弹）要等更久，避免"键位条一次、软键盘再一次"。
+    _settleTimer = Timer(_startupDone ? settleDelay : startupDelay,
+        _applyPendingResize);
   }
 
   /// 取消尚未生效的 resize（会话销毁时调用）。
@@ -171,7 +217,7 @@ class ReflowOnSettleTerminal extends Terminal {
 
     // 1. 在缓冲还干净的时候，先算出"重建后的缓冲"（内容 + 光标位置）。
     final rebuilt = _rebuildBuffer(width, height);
-    if (_kDiag) _log('before');
+    if (kReflowDiag) _log('before');
 
     // 2. 唯一的一次 resize：PTY 的 window-change 在这里发出，行列数和滚屏边距
     //    由它维护。它可能顺手 pop / truncate 缓冲，第 3 步会整体覆盖掉。
@@ -183,10 +229,20 @@ class ReflowOnSettleTerminal extends Terminal {
 
     _resizing = false;
 
-    if (_kDiag) {
+    // 启动阶段的第一次落定：会话层正 await 它，好把 shell 通道直接按这个尺寸
+    // 创建（PTY 与网格从第一帧起就一致 → 启动全过程零 window-change）。
+    final startup = !_startupDone;
+    if (startup) {
+      _startupDone = true;
+      _startupResizeCount++;
+      if (!_firstSettle.isCompleted) _firstSettle.complete();
+    }
+
+    if (kReflowDiag) {
       _log('after');
       debugPrint('REFLOW applied #$_appliedResizeCount '
-          '($_requestedResizeCount 次布局请求 → 1 次 resize / 1 个 window-change)');
+          '($_requestedResizeCount 次布局请求 → 1 次 resize / '
+          '1 个 window-change, startup=$startup/$_startupResizeCount)');
     }
 
     // `Terminal.resize` 自己不通知监听者（只有 write 会），少了这一下渲染层在
@@ -379,7 +435,8 @@ class ReflowOnSettleTerminal extends Terminal {
   }
 }
 
-const bool _kDiag = bool.fromEnvironment('REFLOW_DIAG');
+/// 诊断日志开关：`flutter build --dart-define=REFLOW_DIAG=true`。
+const bool kReflowDiag = bool.fromEnvironment('REFLOW_DIAG');
 
 class _LinePart {
   const _LinePart(this.line, this.trimmed, this.wrapped);

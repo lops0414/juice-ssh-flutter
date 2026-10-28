@@ -1,0 +1,158 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:juice_ssh_flutter/terminal/terminal_reflow.dart';
+
+/// 记录真正发给远端 PTY 的 `window-change`。
+///
+/// 只有 shell 通道建立之后才计：会话层在 [ReflowOnSettleTerminal.waitForFirstSettle]
+/// 之后才建 shell，所以启动阶段那次落定直接用作 PTY 的初始尺寸。
+class _PtyRecorder {
+  bool shellStarted = false;
+  final List<List<int>> calls = <List<int>>[];
+
+  void record(int width, int height, int pixelWidth, int pixelHeight) {
+    if (!shellStarted) return;
+    calls.add(<int>[width, height, pixelWidth, pixelHeight]);
+  }
+}
+
+/// 启动阶段用短延时，避免测试真等 320ms。
+const _startup = Duration(milliseconds: 40);
+const _settle = Duration(milliseconds: 20);
+
+void main() {
+  test('进会话：键位条 + 软键盘三次尺寸变化 → 启动阶段 0 个 window-change', () async {
+    final pty = _PtyRecorder();
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      onResize: pty.record,
+    );
+
+    // 会话层在建 shell 之前先等一次"稳定后的尺寸"。
+    final ready = terminal.waitForFirstSettle(
+      timeout: const Duration(milliseconds: 500),
+    );
+
+    // 进会话时的三次布局：全屏 → Hacker's Keyboard 键位条 → 手机软键盘。
+    terminal.resize(51, 53);
+    terminal.resize(51, 40);
+    terminal.resize(51, 33);
+    expect(terminal.appliedResizeCount, 0, reason: '键盘动画期间不许 resize');
+
+    final settled = await ready;
+    expect(settled, isTrue);
+    expect(terminal.startupResizeCount, 1, reason: '启动阶段只该落定一次');
+    expect(terminal.startupDone, isTrue);
+    // 落定的是最后一个（最终）尺寸。
+    expect(terminal.viewWidth, 51);
+    expect(terminal.viewHeight, 33);
+    // 启动全过程没有给远端发过 window-change。
+    expect(pty.calls, isEmpty, reason: '启动阶段不该有 window-change');
+
+    // 用最终尺寸建 shell，此后才允许发 window-change。
+    pty.shellStarted = true;
+
+    // 之后一次转屏仍然只有 1 次 resize / 1 个 window-change。
+    terminal.resize(106, 17);
+    terminal.flushPendingResize();
+    expect(terminal.appliedResizeCount, 2);
+    expect(terminal.startupResizeCount, 1);
+    expect(pty.calls.length, 1);
+    expect(pty.calls.single[0], 106);
+    expect(pty.calls.single[1], 17);
+  });
+
+  test('启动阶段键盘继续抖动：只认最后一次尺寸，仍然只落定一次', () async {
+    final pty = _PtyRecorder();
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      onResize: pty.record,
+    );
+    terminal.resize(51, 53);
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    terminal.resize(51, 44); // 键位条
+    terminal.resize(51, 39); // 键位条 + 状态栏
+    terminal.resize(51, 30); // 软键盘
+    final settled = await terminal.waitForFirstSettle(
+      timeout: const Duration(milliseconds: 500),
+    );
+    expect(settled, isTrue);
+    expect(terminal.startupResizeCount, 1);
+    expect(terminal.viewHeight, 30);
+    expect(pty.calls, isEmpty);
+  });
+
+  test('后台会话没有布局回调：超时兜底返回 false，不卡住建连', () async {
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+    );
+    final settled = await terminal.waitForFirstSettle(
+      timeout: const Duration(milliseconds: 40),
+    );
+    expect(settled, isFalse, reason: '没有布局时必须超时返回，不能一直等');
+    expect(terminal.startupResizeCount, 0);
+    expect(terminal.startupDone, isFalse);
+  });
+
+  test('键盘弹出：insets 连续变化只应用 1 次尺寸，内容锚点不变', () {
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+    );
+    terminal.resize(51, 20);
+    terminal.flushPendingResize(); // 启动阶段落定
+    for (var i = 0; i < 12; i++) {
+      terminal.write('row$i ${'k' * 20}\r\n');
+    }
+    terminal.write('prompt\$ ');
+
+    String units() {
+      final buffer = terminal.buffer;
+      final out = StringBuffer();
+      for (var i = 0; i < buffer.lines.length; i++) {
+        final length = buffer.lines[i].getTrimmedLength(terminal.viewWidth);
+        if (length > 0) out.write(buffer.lines[i].getText(0, length));
+      }
+      return out.toString();
+    }
+
+    final before = units();
+    final cursorBefore = terminal.buffer.absoluteCursorY;
+    final appliedBefore = terminal.appliedResizeCount;
+
+    // viewInsets 0 → 300 的动画：可视区连续变矮（每帧一次布局）。
+    for (final inset in [60, 120, 180, 240, 300]) {
+      terminal.resize(51, 20 - inset ~/ 30);
+      // 尺寸调整中：页面不该贴底、缓冲区一字不动、PTY 不多发。
+      expect(terminal.viewportSettled, isFalse, reason: 'inset=$inset');
+      expect(terminal.appliedResizeCount, appliedBefore);
+      expect(units(), before, reason: 'inset=$inset 时内容被动过');
+    }
+
+    // 动画结束：只应用一次，内容与光标锚点都保持。
+    terminal.flushPendingResize();
+    expect(terminal.appliedResizeCount, appliedBefore + 1,
+        reason: '键盘弹出只该有 1 次 resize');
+    expect(terminal.viewportSettled, isTrue);
+    expect(units(), before, reason: '键盘弹出后内容丢了字符');
+    expect(terminal.buffer.absoluteCursorY, cursorBefore,
+        reason: '光标锚点被重置了（会表现为画面抬升/回位）');
+    expect(terminal.viewHeight, lessThan(20), reason: '可视行数必须让出键盘');
+  });
+
+  test('启动落定之后就不再等：waitForFirstSettle 立即返回 true', () async {
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+    );
+    terminal.resize(51, 40);
+    terminal.flushPendingResize();
+    expect(terminal.startupDone, isTrue);
+    final settled = await terminal.waitForFirstSettle(
+      timeout: const Duration(milliseconds: 500),
+    );
+    expect(settled, isTrue);
+  });
+}

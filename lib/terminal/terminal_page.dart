@@ -29,6 +29,7 @@ import 'terminal_pickers.dart';
 import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
+import 'terminal_reflow.dart';
 import 'terminal_session.dart';
 
 /// @brief SSH 终端会话页面。
@@ -556,10 +557,40 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!mounted) return;
     final terminal = _controller.terminal;
     _diagResize(terminal, tag);
+    if (kReflowDiag) _logViewportLayout(terminal, tag);
+
+    // 尺寸调整中（转屏动画、键盘起落）：网格还是旧的，此时 `maxScrollExtent`
+    // 比真实值大。若在这里贴底，内容会先整体抬起；等 resize 落定、网格变矮，
+    // 再贴底又会刷回原位 —— 用户报的"键盘弹出内容抬升一次再回原位"就是这个
+    // 双重效果。落定后（notifyListeners → 再布局）才修正一次。
+    if (!terminal.viewportSettled) return;
+
     final trimmed = _trimTrailingBlankLines(terminal);
     _clampTerminalScroll(extraShift: trimmed);
     var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
     if (head.length > 44) head = head.substring(0, 44);
+  }
+
+  /// @brief 诊断（编译期开关 `REFLOW_DIAG=true`）：键盘/转屏这一轮的可视区状态。
+  ///
+  /// 关键量：`ime`（`viewInsets.bottom`，键盘动画期间会连续变十几次）、
+  /// `scroll`/`max`（当前滚动偏移与最大可滚距离，判断是不是贴底导致的跳动）、
+  /// `abs`（光标绝对行，判断内容锚点有没有被重置）。
+  void _logViewportLayout(ReflowOnSettleTerminal terminal, String tag) {
+    final ime = MediaQuery.viewInsetsOf(context).bottom;
+    final position = _terminalScroll.hasClients ? _terminalScroll.position : null;
+    debugPrint('REFLOW layout[$tag] ${terminal.viewWidth}x${terminal.viewHeight} '
+        'lines=${terminal.buffer.lines.length} '
+        'ime=${ime.toStringAsFixed(1)} '
+        'scroll=${position?.pixels.toStringAsFixed(1)} '
+        'max=${position?.maxScrollExtent.toStringAsFixed(1)} '
+        'vp=${position?.viewportDimension.toStringAsFixed(1)} '
+        'abs=${terminal.buffer.absoluteCursorY} '
+        'stuck=$_terminalStuckToBottom '
+        'settled=${terminal.viewportSettled} '
+        'applied=${terminal.appliedResizeCount} '
+        'startup=${terminal.startupResizeCount} '
+        'avoidInset=true');
   }
 
   /// @brief 诊断（编译期开关 RESIZE_DIAG=true）：记录尺寸、行数与关键内容行号。

@@ -73,6 +73,7 @@ void main() {
     final pty = _ResizeRecorder();
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
+      startupDelay: _settle,
       onResize: pty.record,
     );
 
@@ -121,7 +122,10 @@ void main() {
   });
 
   test('再稳定回 51 列：同样"字符全在 + 重新重排"', () async {
-    final terminal = ReflowOnSettleTerminal(settleDelay: _settle);
+    final terminal = ReflowOnSettleTerminal(
+      settleDelay: _settle,
+      startupDelay: _settle,
+    );
     terminal.resize(51, 20);
     await _waitSettled();
     terminal.write(_payload());
@@ -149,6 +153,7 @@ void main() {
     final pty = _ResizeRecorder();
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
+      startupDelay: _settle,
       onResize: pty.record,
     );
 
@@ -202,6 +207,7 @@ void main() {
     final pty = _ResizeRecorder();
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
+      startupDelay: _settle,
       onResize: pty.record,
     );
     terminal.resize(51, 20);
@@ -223,6 +229,7 @@ void main() {
     final pty = _ResizeRecorder();
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
+      startupDelay: _settle,
       onResize: pty.record,
     );
     terminal.resize(51, 20);
