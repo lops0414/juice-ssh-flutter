@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/scheduler.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../debug/input_diag.dart';
 import 'terminal_cell.dart';
 
 /// @brief UI 侧收到的屏幕补丁：只包含**脏行**，未变化的行不传。
@@ -29,6 +31,8 @@ class ScreenPatch {
     this.firstLine = 0,
     this.scrollOffset = 0,
     this.historyLines = 0,
+    this.seq = 0,
+    this.emitMicros = 0,
   });
 
   /// @brief 终端列数。
@@ -70,6 +74,18 @@ class ScreenPatch {
 
   /// @brief 最多能回看多少行（= 缓冲区总行数 - 窗口行数）。
   final int historyLines;
+
+  /// @brief 补丁序号（引擎侧单调递增，用来把 `patch` 与 `frame` 两行日志对上）。
+  ///
+  /// 只有 `--dart-define=INPUT_DIAG=true` 的构建才需要它，但字段本身无害。
+  final int seq;
+
+  /// @brief 补丁**发出**时刻（`DateTime.now().microsecondsSinceEpoch`）。
+  ///
+  /// 用墙钟而不是各自的 `Stopwatch`：埋点要算的是**跨 isolate** 的延迟，
+  /// 两个 isolate 的 `Stopwatch` 起点不同，只有墙钟能直接相减。
+  /// 未开埋点时为 0。
+  final int emitMicros;
 }
 
 /// @brief 引擎侧命令。
@@ -175,7 +191,19 @@ class TerminalEngine {
       // after closing`。这不是"丢帧"，帧本来就没人收了；不吞掉的话会变成
       // 测试里"after the test had completed"的未捕获异常。
       if (controller.isClosed) return;
-      if (message is ScreenPatch) controller.add(message);
+      if (message is! ScreenPatch) return;
+      // 埋点：补丁从引擎 isolate 发出 → 本 isolate 收到（`lat_us` 是跨 isolate
+      // 真实延迟），再等这一帧画完补一条 `frame`，就能把"补丁 → 上屏"拆开。
+      InputDiag.patchIn(
+        seq: message.seq,
+        emitMicros: message.emitMicros,
+        dirty: message.dirtyRows.length,
+        full: message.full,
+        cols: message.cols,
+        rows: message.rows,
+      );
+      controller.add(message);
+      _logPatchFrame(message);
     });
     return TerminalEngine._(isolate, commands, controller);
   }
@@ -200,6 +228,16 @@ class TerminalEngine {
 
   /// @brief 回到实时跟随（滚回底部），后续输出会自动把窗口推着走。
   void scrollToBottom() => _commands.send(const _EngineCommand.tail());
+
+  /// @brief 埋点：补丁这一帧画完之后再记一条 `frame`。
+  ///
+  /// 只有在 `--dart-define=INPUT_DIAG=true` 时才有开销（关闭时第一步就返回）。
+  static void _logPatchFrame(ScreenPatch patch) {
+    if (!InputDiag.diag) return;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      InputDiag.patchFrame(patch.seq, patch.cols, patch.rows);
+    });
+  }
 
   /// @brief 停止引擎 isolate。
   void dispose() {
@@ -248,6 +286,28 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   // （`cell.dart:3-26`），所以整条 engine 生命周期里只建这一个实例反复复用，
   // 避免每帧 rows×cols 次分配。
   final cellData = CellData.empty();
+
+  // --------------------------------------------------- 补丁合并 --
+  //
+  // `tree` / `yes` 这类命令的洪峰里，远端输出被切成 4096 字符的块，每块一条
+  // `write` 命令 —— 逐块 `emit()` 会让 UI isolate 收到成百上千条补丁，输入事件
+  // 与返回键都要排在它们后面（用户实测："t 先出来，接下来 ree 卡住"、
+  // "洪峰后按返回不立即弹确认框"）。把同一窗口内的多次写入合并成一次补丁：
+  // 脏行本来就是相对"上一次已发送内容"算的，合并不会丢内容，只是少发几帧。
+
+  /// @brief 静默期：距上次发补丁超过这么久，就当用户在正常打字，立刻发。
+  ///
+  /// 交互输入（回显只有几个字符）必须零额外延迟，所以空闲时**不**进合并窗口。
+  const int idleEmitMicros = 30000;
+
+  /// @brief 洪峰期的合并窗口（毫秒）。
+  const int coalesceEmitMs = 8;
+
+  var seq = 0;
+  final emitClock = Stopwatch()..start();
+  var lastEmitMicros = 0;
+  Timer? emitTimer;
+  var pendingDirty = false;
 
   /// @brief 实时跟随时的窗口起始行（缓冲区末尾往前 `rows` 行）。
   int liveStart() => (terminal.buffer.lines.length - rows).clamp(
@@ -321,8 +381,33 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
         firstLine: start,
         scrollOffset: live - start,
         historyLines: live,
+        seq: ++seq,
+        emitMicros: InputDiag.diag
+            ? DateTime.now().microsecondsSinceEpoch
+            : 0,
       ),
     );
+    lastEmitMicros = emitClock.elapsedMicroseconds;
+  }
+
+  /// @brief 把"屏幕变了"排进合并窗口；空闲时立刻发。
+  ///
+  /// 必须定义在 [emit] 之后：Dart 的局部函数要在使用前声明。
+  void scheduleEmit() {
+    pendingDirty = true;
+    if (emitTimer != null) return;
+    final idle = emitClock.elapsedMicroseconds - lastEmitMicros;
+    if (idle >= idleEmitMicros) {
+      pendingDirty = false;
+      emit();
+      return;
+    }
+    emitTimer = Timer(const Duration(milliseconds: coalesceEmitMs), () {
+      emitTimer = null;
+      if (!pendingDirty) return;
+      pendingDirty = false;
+      emit();
+    });
   }
 
   emit(full: true);
@@ -332,7 +417,7 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
     switch (message.op) {
       case 'write':
         terminal.write(message.text);
-        emit();
+        scheduleEmit();
       case 'resize':
         // 退化尺寸不落地：旋转动画会把视口压到 1 行，重排会让内容错位。
         if (message.cols < 20 || message.rows < 5) continue;
