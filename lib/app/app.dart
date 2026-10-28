@@ -5,6 +5,7 @@ import '../data/models.dart';
 import '../debug/diag_probe.dart';
 import '../screens/main_screen.dart';
 import '../screens/pin_lock_screen.dart';
+import '../terminal/keyboard_stability.dart';
 import '../terminal/terminal_page.dart';
 import 'app_resources.dart';
 import 'i18n.dart';
@@ -200,15 +201,20 @@ class _JuiceAppState extends State<JuiceApp> with WidgetsBindingObserver {
           // 系统会像对原版那样把窗口让到导航栏之上，于是这里取到的
           // `viewPadding.bottom` 是 0，这层 padding 自然退化成无操作。保留是为了
           // 兜住其它窗口几何情形（如分屏、异形屏底部缺口）。
-          builder: (context, child) => Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.viewPaddingOf(context).bottom,
-            ),
-            child: JuicePaletteScope(
-              palette: isDark ? JuicePalette.dark : JuicePalette.light,
-              child: JuiceI18n(
-                strings: widget.strings,
-                child: child ?? const SizedBox.shrink(),
+          builder: (context, child) => StableInsets(
+            // 键盘可视区"终值"化：让 Scaffold 在键盘动画的第一帧就一次缩到位
+            // （见 keyboard_stability.dart）。放在 MaterialApp 的 builder 里，
+            // 全应用（终端页、键位条）看到的是同一个稳定值。
+            child: Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewPaddingOf(context).bottom,
+              ),
+              child: JuicePaletteScope(
+                palette: isDark ? JuicePalette.dark : JuicePalette.light,
+                child: JuiceI18n(
+                  strings: widget.strings,
+                  child: child ?? const SizedBox.shrink(),
+                ),
               ),
             ),
           ),

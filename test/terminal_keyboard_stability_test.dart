@@ -2,15 +2,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:juice_ssh_flutter/terminal/keyboard_stability.dart';
 
 void main() {
-  test('键盘第一次弹出：跟随动画并记住终值', () async {
+  test('键盘第一次弹出：动画期间不动布局，停下后一次性跳到位', () async {
     final insets = StableKeyboardInsets(
       learnDelay: const Duration(milliseconds: 20),
     );
+    var learned = 0;
     expect(insets.resolve(0), 0);
-    expect(insets.resolve(120), 120, reason: '首次没有缓存，只能跟随');
-    expect(insets.resolve(300), 300);
+    // 首次没有缓存：动画期间保持 0（布局不动、网格一次都不改）。
+    for (final raw in <double>[60, 120, 200, 300]) {
+      expect(insets.resolve(raw, onLearned: () => learned++), 0,
+          reason: 'raw=$raw 时不该跟动画改布局');
+    }
     await Future<void>.delayed(const Duration(milliseconds: 40));
     expect(insets.cached, 300, reason: '动画停下后应该记住终值');
+    expect(learned, 1, reason: '停下后只通知一次，由页面 setState 跳到终值');
+    // 之后恒定。
+    expect(insets.resolve(300), 300);
   });
 
   test('第二次弹出：第一帧就跳到终值，动画期间一帧都不变', () async {

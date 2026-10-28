@@ -160,31 +160,18 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 是 0，只能靠逐帧的全局矩形看出来。
   final GlobalKey _terminalViewKey = GlobalKey();
 
-  /// @brief 键盘可视区稳定器：用缓存终值让"第一帧就跳到位"。
-  final StableKeyboardInsets _keyboardInsets = StableKeyboardInsets();
+  /// @brief 键位条（Hacker's Keyboard 那两行）的几何锚点。
+  ///
+  /// 诊断要用它证明"键位条完整显示在键盘正上方"：
+  /// `keybarBottom <= screenH - ime`（见 `_logViewportLayout`）。
+  final GlobalKey _keyRowKey = GlobalKey();
 
   /// @brief 输入法显示去重：一次用户动作只允许一次 `TextInput.show`。
   final KeyboardShowGuard _kbdShowGuard = KeyboardShowGuard();
 
-  /// 本帧生效的键盘高度（诊断用）。
+  /// 本帧生效的键盘高度（诊断用；应用根部的 `StableInsets` 已经把
+  /// `viewInsets.bottom` 换成"终值"，所以这里读到的就是生效值）。
   double _lastEffectiveInset = 0;
-
-  /// @brief 本帧就该生效的键盘高度。
-  ///
-  /// 用户要的语义："动画一开始就用终值一次性跳到位"。第一次弹键盘时还没有缓存，
-  /// 只能先跟随动画，停下后把终值记住；之后每次弹起/收起，第一帧就用缓存值
-  /// 直接切到终态 —— `viewInsets` 随后怎么动画都不再影响布局。
-  double _stableKeyboardHeight(BuildContext context) {
-    final raw = MediaQuery.viewInsetsOf(context).bottom;
-    final effective = _keyboardInsets.resolve(raw);
-    _lastEffectiveInset = effective;
-    if (kReflowDiag && (effective - raw).abs() > 0.5) {
-      debugPrint('REFLOW ime raw=${raw.toStringAsFixed(1)} '
-          'eff=${effective.toStringAsFixed(1)} '
-          'cached=${_keyboardInsets.cached.toStringAsFixed(1)}');
-    }
-    return effective;
-  }
 
   /// @brief 用户当前是否贴在底部（没在翻历史）。
   ///
@@ -558,7 +545,28 @@ class _TerminalPageState extends State<TerminalPage> {
 
   // ---------------------------------------------------------- 键盘 --
 
+  /// @brief 轻点终端：键盘没弹出来就先弹键盘，已经弹着才切键位条。
+  ///
+  /// 原版教程的"点击终端以显示弹出键盘"是**两步语义**：
+  ///  * 输入法没显示（用户自己划下去了 / 刚进页面还没弹）→ 先把输入法顶出来，
+  ///    这一次动作只有一个 `TextInput.show`（[KeyboardShowGuard] 记账）；
+  ///  * 输入法已经在显示 → 切键位条（`hacker_keyboard` 那两行）的显隐。
+  /// 用原生 `WindowInsets.isVisible(ime())` 判断真实状态，不用 Dart 侧记账值：
+  /// 用户用系统手势划掉键盘后记账值会失配，第一次点击就白点了。
+  Future<void> _handleTerminalTap() async {
+    final native = await JuiceSystemUi.isImeVisible();
+    if (!mounted) return;
+    final visible =
+        native ?? (_softKeyboardVisible && MediaQuery.viewInsetsOf(context).bottom > 0);
+    if (visible) {
+      setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+    } else {
+      await _showSoftKeyboard();
+    }
+  }
+
   /// @brief 切换软键盘显隐：真实状态从原生侧查，查不到才退回记账值。
+
   Future<void> _toggleSoftKeyboard() async {
     // 真实状态**从原生侧查**（`WindowInsets.isVisible(ime())`）。
     //
@@ -589,6 +597,12 @@ class _TerminalPageState extends State<TerminalPage> {
   void _afterLayout(String tag) {
     if (!mounted) return;
     final terminal = _controller.terminal;
+    // 本帧生效的键盘高度：根部 `StableInsets` 已经把 `viewInsets.bottom` 换成
+    // 终值，所以这里读到的就是**布局真正用到的**那个值（非诊断构建也要读，
+    // 启动预测与键盘窗口的关闭都依赖它）。
+    _lastEffectiveInset = MediaQuery.viewInsetsOf(context).bottom;
+    // 键盘终值到手：关掉"键盘弹出窗口"，把（键位条 + 键盘）合成的那次结算发出去。
+    if (_lastEffectiveInset > 0) terminal.endKeyboardWindow();
     _diagResize(terminal, tag);
     if (kReflowDiag) _logViewportLayout(terminal, tag);
 
@@ -600,6 +614,14 @@ class _TerminalPageState extends State<TerminalPage> {
 
     final trimmed = _trimTrailingBlankLines(terminal);
     _clampTerminalScroll(extraShift: trimmed);
+    // 无键盘时的网格是"下一次连接的预测尺寸"：下次建 shell 直接用它，
+    // 启动阶段就能 0 个 window-change（有键盘的尺寸会被当作预测值反而会错）。
+    if (_lastEffectiveInset <= 0 && terminal.viewportSettled) {
+      StartupGridCache.instance.remember(
+        terminal.viewWidth,
+        terminal.viewHeight,
+      );
+    }
     var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
     if (head.length > 44) head = head.substring(0, 44);
   }
@@ -611,6 +633,23 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `abs`（光标绝对行，判断内容锚点有没有被重置）。
   void _logViewportLayout(ReflowOnSettleTerminal terminal, String tag) {
     final ime = MediaQuery.viewInsetsOf(context).bottom;
+    _lastEffectiveInset = ime;
+    // 键位条几何：底边必须落在键盘上沿之上（`screenH - ime`），
+    // 否则就是被软键盘盖住 —— 这一行就是"没被遮挡"的可数证据。
+    final keyBox = _keyRowKey.currentContext?.findRenderObject() as RenderBox?;
+    final keyTop = keyBox?.localToGlobal(Offset.zero);
+    final keyBottom = keyTop == null ? null : keyTop.dy + keyBox!.size.height;
+    final screenH = MediaQuery.sizeOf(context).height;
+    final imeRaw = StableInsets.debugRawInset;
+    final keybarTop = screenH - (imeRaw > 0 ? imeRaw : ime);
+    debugPrint('REFLOW keybar '
+        'dy=${keyTop?.dy.toStringAsFixed(1) ?? '-'} '
+        'h=${keyBox?.size.height.toStringAsFixed(1) ?? '-'} '
+        'bottom=${keyBottom?.toStringAsFixed(1) ?? '-'} '
+        'screenH=${screenH.toStringAsFixed(1)} '
+        'imeTop=${keybarTop.toStringAsFixed(1)} '
+        'ime=${ime.toStringAsFixed(1)} imeRaw=${imeRaw.toStringAsFixed(1)} '
+        'above=${keyBottom == null ? '-' : (keyBottom <= keybarTop + 0.5)}');
     final position = _terminalScroll.hasClients ? _terminalScroll.position : null;
     // 几何证据：视图的全局矩形。"抬升再回位"只能在这里看出来 ——
     // 滚动偏移全程是 0。
@@ -756,11 +795,17 @@ class _TerminalPageState extends State<TerminalPage> {
           MediaQuery.viewInsetsOf(context).bottom > 0,
     )) {
       if (kReflowDiag) {
-        debugPrint('REFLOW kbdshow skipped n=${_kbdShowGuard.count}');
+        // 用 `print` 而不是 `debugPrint`：后者是节流的（约 12KB/s），真机上这条
+        // 打点会被前面的诊断行挤掉而**完全看不到**。
+        // ignore: avoid_print
+        print('REFLOW kbdshow skipped n=${_kbdShowGuard.count}');
       }
       return;
     }
     _softKeyboardVisible = true;
+    // 打开"键盘弹出窗口"：这一次动作后面还会有键位条出现 / 键盘弹起两个高度
+    // 变化，它们只允许合成 1 个 window-change（见 terminal_reflow.dart）。
+    _controller.terminal.beginKeyboardWindow();
     _terminalFocus.requestFocus();
     // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
     // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
@@ -778,7 +823,9 @@ class _TerminalPageState extends State<TerminalPage> {
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
     _kbdShowGuard.markShown();
     if (kReflowDiag) {
-      debugPrint('REFLOW kbdshow n=${_kbdShowGuard.count} '
+      // `print`：绕过 `debugPrint` 的节流，保证真机看得到。
+      // ignore: avoid_print
+      print('REFLOW kbdshow n=${_kbdShowGuard.count} '
           'visible=$_softKeyboardVisible');
     }
   }
@@ -1132,11 +1179,9 @@ class _TerminalPageState extends State<TerminalPage> {
         // 整片底色是 `#254E59`（= 主题背景 + 12% 白），动作按钮
         // `[985,138][1080,264]` 是**浮在终端上**的。所以这里让 body 伸到
         // AppBar 后面，并把 AppBar 做成全透明。
-        // 键盘起落由我们自己按"缓存终值"处理（见 `_stableKeyboardHeight`）：
-        // 弹起/收起的**第一帧**就跳到终值，动画期间布局完全不动。
-        // 所以这里关掉 Scaffold 自带的"跟随 viewInsets 动画改 body 高度"，
-        // 否则就是一边动画一边跟，用户看到的仍是一次抬升。
-        resizeToAvoidBottomInset: false,
+        // 键盘起落由应用根部的 `StableInsets` 统一给出**终值**（见
+        // keyboard_stability.dart）：Scaffold 仍然 `resizeToAvoidBottomInset: true`，
+        // 于是 body（含键位条）被一次性缩到键盘正上方，网格只变一次。
         extendBodyBehindAppBar: true,
         appBar: AppBar(
           backgroundColor: Colors.transparent,
@@ -1264,6 +1309,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 构建 70dp 额外键行（`HackerKeyboard`），底色取终端配色。
   Widget _buildKeyRow() {
     return ColoredBox(
+      key: _keyRowKey,
       color: _controller.keyBarBackground,
       child: HackerKeyboard(
         onKeyTag: _onKeyTag,
@@ -1479,7 +1525,7 @@ class _TerminalPageState extends State<TerminalPage> {
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
-      setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+      unawaited(_handleTerminalTap());
       return;
     }
     _handleHorizontalSwipe(event);
@@ -1606,13 +1652,7 @@ class _TerminalPageState extends State<TerminalPage> {
               // 视口尺寸变化（旋转屏幕、键位条切换、软键盘起落）后重新贴底。
               // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
               // 那时 xterm 才算完新的行列数。
-              // 键盘可视区：**第一帧就用缓存的终值跳到位**，动画期间这个值不变，
-              // 所以终端可视区与网格一帧到位、没有过渡帧、也没有回落。
-              final keyboardInset = _stableKeyboardHeight(context);
-              final size = Size(
-                constraints.maxWidth,
-                math.max(0.0, constraints.maxHeight - keyboardInset),
-              );
+              final size = Size(constraints.maxWidth, constraints.maxHeight);
               // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
               // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
               // 滚到底时首行不会再被切成半行（真机横屏上那截"脏字"就是它）。

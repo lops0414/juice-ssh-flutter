@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
+
 /// @brief 键盘弹出/收起时的可视区"稳定器"：让动画**第一帧就用终值跳到位**。
 ///
 /// 用户要的语义（原话）："动画一开始就用终值一次性跳到位"。做法是缓存上一次
@@ -26,23 +28,35 @@ class StableKeyboardInsets {
   double get cached => _cache;
 
   /// 把系统给的 [raw]（`MediaQuery.viewInsets.bottom`）映射成本帧就该生效的高度。
-  double resolve(double raw) {
+  ///
+  /// * 有缓存：`raw > 0` 的第一帧就返回终值，动画期间恒定；
+  /// * 无缓存（本次会话第一次弹键盘）：动画期间**保持 0**（布局不动、网格一次都
+  ///   不改），等它停下（[learnDelay] 内不再变化）后记住并回调 [onLearned]，
+  ///   由调用方 `setState` 一次性跳到终值 —— 一次键盘弹出只产生 **1 次**网格变化，
+  ///   而不是逐帧 11~12 次；
+  /// * `raw <= 0`（收起）：同一帧返回 0。
+  double resolve(double raw, {void Function()? onLearned}) {
     _learnTimer?.cancel();
     _learnTimer = null;
 
     if (raw <= 0) {
-      // 收起：同一帧就还原，不跟动画。
+      // 收起：同一帧就还原，不跟动画。缓存保留，下次弹起第一帧就到终值。
       _lastRaw = 0;
       return 0;
     }
 
     _lastRaw = raw;
-    if (_cache <= 0) {
-      // 首次弹键盘：还没有终值可跳，先跟随动画，停下后记住。
-      _learnTimer = Timer(learnDelay, () => _cache = _lastRaw);
-      return raw;
-    }
-    // 有缓存：第一帧就跳到终值，动画期间不再变化。
+    // 动画停下那一刻校正一次缓存：
+    //  * 有缓存且与终值相同 → 不回调（布局完全不动，幂等）；
+    //  * 换了输入法 / 横竖屏导致键盘高度不同 → 补一次真实高度（否则键位条会
+    //    错位：缓存偏小就被键盘盖住，偏大就在键位条下面留一条空隙）。
+    _learnTimer = Timer(learnDelay, () {
+      final value = _lastRaw;
+      if (value <= 0) return;
+      final changed = (value - _cache).abs() > 0.5;
+      _cache = value;
+      if (changed) onLearned?.call();
+    });
     return _cache;
   }
 
@@ -113,5 +127,51 @@ class StartupGridCache {
     columns = cols;
     this.rows = rows;
     primed = true;
+  }
+}
+
+/// @brief 全应用级的"稳定键盘可视区"包装：Scaffold 看到的是**终值**。
+///
+/// 键盘弹起/收起的动画期间，这里始终只给出"终值"（见 [StableKeyboardInsets]），
+/// 所以 `Scaffold(resizeToAvoidBottomInset: true)` 会把 body 一次性缩到位：
+/// body 里的键位条一起让到键盘正上方，网格也只变一次。
+class StableInsets extends StatefulWidget {
+  const StableInsets({super.key, required this.child, this.controller});
+
+  final Widget child;
+
+  /// 注入自己的实例（测试用）；不传则内部自建。
+  final StableKeyboardInsets? controller;
+
+  @override
+  State<StableInsets> createState() => _StableInsetsState();
+}
+
+class _StableInsetsState extends State<StableInsets> {
+  late final StableKeyboardInsets _insets =
+      widget.controller ?? StableKeyboardInsets();
+
+  /// 诊断用：**原生**（未稳定化）的 `viewInsets.bottom`，供页面把
+  /// "键位条底边 <= 键盘上沿（screenH - ime）"打进日志做证明。
+  static double debugRawInset = 0;
+
+  Size? _lastSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    // 尺寸（含横竖屏）变了：输入法高度会跟着变，旧缓存不可信，丢掉重新学。
+    if (_lastSize != null && _lastSize != mq.size) _insets.reset();
+    _lastSize = mq.size;
+    final raw = mq.viewInsets.bottom;
+    debugRawInset = raw;
+    final effective = _insets.resolve(raw, onLearned: () {
+      if (mounted) setState(() {});
+    });
+    // 注意：无论相等与否都包一层，避免树形变化导致子树重建。
+    return MediaQuery(
+      data: mq.copyWith(viewInsets: mq.viewInsets.copyWith(bottom: effective)),
+      child: widget.child,
+    );
   }
 }

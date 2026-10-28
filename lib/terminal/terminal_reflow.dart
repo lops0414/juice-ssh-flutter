@@ -121,6 +121,17 @@ class ReflowOnSettleTerminal extends Terminal {
   /// 真正改过几次网格（键盘动画期间每帧一次）。
   int _gridResizeCount = 0;
 
+  /// @brief "键盘弹出窗口"是否开着。
+  ///
+  /// 用户的一次动作（连上终端就弹键盘 / 点键位条上的键盘键）会连续产生**两个**
+  /// 高度变化：键位条出现、键盘弹起。它们是同一次动作，只允许 **1 个**
+  /// `window-change` —— 窗口开着时高度变化只改网格、不结算 PTY，等键盘终值生效
+  /// （[endKeyboardWindow]）再一次性通知。
+  bool _keyboardWindow = false;
+
+  /// 窗口的兜底上限：键盘因为任何原因没弹出来时，不能让 PTY 一直不结算。
+  Timer? _keyboardWindowDeadline;
+
   int? _pixelWidth;
   int? _pixelHeight;
 
@@ -264,8 +275,36 @@ class ReflowOnSettleTerminal extends Terminal {
     );
   }
 
+  /// @brief 打开"键盘弹出窗口"：这段时间里的高度变化合并成 1 个 window-change。
+  void beginKeyboardWindow({
+    Duration maxWait = const Duration(milliseconds: 2500),
+  }) {
+    _keyboardWindow = true;
+    _keyboardWindowDeadline?.cancel();
+    _keyboardWindowDeadline = Timer(maxWait, () {
+      if (kReflowDiag) {
+        debugPrint('REFLOW keyboard window timeout -> settle');
+      }
+      endKeyboardWindow();
+    });
+  }
+
+  /// @brief 键盘终值已经生效（或兜底超时）：结算并关闭窗口。
+  void endKeyboardWindow() {
+    _keyboardWindowDeadline?.cancel();
+    _keyboardWindowDeadline = null;
+    if (!_keyboardWindow) return;
+    _keyboardWindow = false;
+    if (hasPendingResize) _settleHeightOnly();
+  }
+
   /// 取消尚未生效的 resize（会话销毁时调用）。
-  void cancelPendingResize() => _clearPending();
+  void cancelPendingResize() {
+    _keyboardWindowDeadline?.cancel();
+    _keyboardWindowDeadline = null;
+    _keyboardWindow = false;
+    _clearPending();
+  }
 
   /// 测试用：跳过等待，立即让待生效尺寸落定。
   @visibleForTesting
@@ -307,6 +346,15 @@ class ReflowOnSettleTerminal extends Terminal {
     _settleTimer?.cancel();
     _settleTimer = null;
     if (!hasPendingResize) return;
+    if (_keyboardWindow) {
+      // 键盘还在弹：网格已经跟上（`_applyGridNow`），但**先不通知 PTY**，
+      // 把这次尺寸留到键盘终值到齐时一起结算 → 一次动作一个 window-change。
+      if (kReflowDiag) {
+        debugPrint('REFLOW settle deferred (keyboard window) '
+            'grid=${viewWidth}x$viewHeight');
+      }
+      return;
+    }
     _clearPending();
     _appliedResizeCount++;
     _markStartupSettled();

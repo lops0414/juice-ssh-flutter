@@ -658,8 +658,8 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
-    // 记住这次稳定尺寸，下次连接直接用（启动阶段不等待布局）。
-    StartupGridCache.instance.remember(width, height);
+    // 注意：**不要**在这里刷新启动预测尺寸。启动预测要的是"无键盘"的网格，
+    // 而这里拿到的常常是键盘弹出后的尺寸；预测值由终端页在无键盘布局时写入。
     final session = _session;
     if (session == null) {
       // 启动阶段：shell 通道还没建，这一次落定会直接用来创建 PTY，
