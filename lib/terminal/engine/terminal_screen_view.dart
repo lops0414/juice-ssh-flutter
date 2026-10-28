@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../debug/input_diag.dart';
 import 'terminal_cell.dart';
 import 'terminal_engine.dart';
 import 'terminal_selection.dart';
@@ -54,6 +56,22 @@ class TerminalScreenController extends ChangeNotifier {
   int get historyLines => _historyLines;
   int _historyLines = 0;
 
+  /// @brief 最近一次应用补丁的序号（引擎侧单调递增）。
+  ///
+  /// 埋点靠它把 `recv seq=N` 与 `paint seq=N` 对起来，事后才能列出"哪些 seq
+  /// 到了却没画"。命中测试、选区这些绘制之外的逻辑都不关心它。
+  int get seq => _seq;
+  int _seq = 0;
+
+  /// @brief 最近一次补丁带的脏行数（`full` 补丁 = 整屏行数）。
+  int get dirtyRows => _dirtyRows;
+  int _dirtyRows = 0;
+
+  /// @brief 绘制计数器（本屏幕独占，跨帧累积）。
+  ///
+  /// 恒定累加：只做几次整数运算、不分配对象；写不写日志由 `INPUT_DIAG` 决定。
+  final PaintDiagCounters paintCounters = PaintDiagCounters();
+
   /// @brief 是否绘制光标（对应 xterm 的 `Terminal.cursorVisibleMode`）。
   ///
   /// 为什么不放进 [ScreenPatch]：光标可见性是**会话级**状态（`\x1b[?25l`
@@ -106,6 +124,8 @@ class TerminalScreenController extends ChangeNotifier {
     _firstLine = patch.firstLine;
     _scrollOffset = patch.scrollOffset;
     _historyLines = patch.historyLines;
+    _seq = patch.seq;
+    _dirtyRows = patch.dirtyRows.length;
     notifyListeners();
   }
 }
@@ -399,6 +419,9 @@ class _TerminalScreenViewState extends State<TerminalScreenView>
               fontSize: widget.fontSize,
               textScaler: widget.textScaler,
               padding: widget.padding,
+              seq: widget.controller.seq,
+              dirtyRows: widget.controller.dirtyRows,
+              counters: widget.controller.paintCounters,
             ),
             child: const SizedBox.expand(),
           );
@@ -584,7 +607,21 @@ class _ScreenPainter extends CustomPainter {
     required this.fontSize,
     required this.textScaler,
     required this.padding,
+    required this.seq,
+    required this.dirtyRows,
+    required this.counters,
   }) : colors = TerminalCellColors(theme);
+
+  /// @brief 本条绘制对应的补丁序号（0 = 还没收到带序号的补丁）。
+  ///
+  /// 与 `recv seq=N` 同一套编号：逐条比对就能列出"到了却没画"的 seq。
+  final int seq;
+
+  /// @brief 这条绘制对应补丁的脏行数（`full` 时 = 整屏行数）。
+  final int dirtyRows;
+
+  /// @brief 绘制计数器（由 controller 持有，跨帧累积）。
+  final PaintDiagCounters counters;
 
   final List<String> rows;
   final List<CellRow?> cellRows;
@@ -630,8 +667,73 @@ class _ScreenPainter extends CustomPainter {
     textScaler: textScaler,
   );
 
+  /// @brief 绘制入口：只做计时与记账，真正的绘制在 [_paintScreen]。
+  ///
+  /// 用 `try/finally` 而不是在每个 `return` 前面补一行：`metrics` 拿不到时会提前
+  /// 返回，漏记会让"到了却没画"凭空多出缺口。埋点**绝不**用 `debugPrint`
+  /// （那会写进终端画面、触发自解析风暴），只走日志 isolate。
   @override
   void paint(Canvas canvas, Size size) {
+    final startedUs = InputDiag.diag ? InputDiag.nowMicros() : 0;
+    try {
+      _paintScreen(canvas, size);
+    } finally {
+      _recordPaint(startedUs);
+    }
+  }
+
+  /// @brief 当前帧的标识（同一帧内多次 `paint` 必须拿到同一个值）。
+  ///
+  /// 不用"现在几点"自己算：测试里连续两帧的时间戳可能完全相同，那样第二帧会被
+  /// 误当成"同一帧"压掉。调度器的帧时间戳才是**一帧之内恒定**的那个量。
+  /// 拿不到调度器（纯单测直接调 `paint`）时返回 null，由计数器当作独立帧。
+  static int? _frameKey() {
+    final scheduler = _scheduler();
+    if (scheduler == null) return null;
+    if (scheduler.schedulerPhase != SchedulerPhase.persistentCallbacks) {
+      return null;
+    }
+    return scheduler.currentFrameTimeStamp.inMicroseconds;
+  }
+
+  /// @brief 调度器（拿不到就记住"拿不到"，别每帧抛一次异常）。
+  static SchedulerBinding? _scheduler() {
+    var available = _schedulerAvailable;
+    if (available == null) {
+      try {
+        SchedulerBinding.instance;
+        available = true;
+      } catch (_) {
+        available = false;
+      }
+      _schedulerAvailable = available;
+    }
+    return available ? SchedulerBinding.instance : null;
+  }
+
+  static bool? _schedulerAvailable;
+
+  /// @brief 记一次绘制：先过计数器，需要写日志时才走日志 isolate（每帧最多一条）。
+  void _recordPaint(int startedUs) {
+    final micros = startedUs == 0 ? 0 : InputDiag.nowMicros() - startedUs;
+    final emit = counters.record(
+      seq: seq,
+      dirtyRows: dirtyRows,
+      micros: micros,
+      frame: _frameKey(),
+    );
+    if (!emit || !InputDiag.diag) return;
+    InputDiag.paintDone(
+      seq: counters.lastSeq,
+      dirty: counters.lastDirtyRows,
+      micros: counters.lastMicros,
+      paints: counters.logged,
+      dup: counters.lastDup,
+    );
+  }
+
+  /// @brief 真正的绘制（原 [paint] 主体）。
+  void _paintScreen(Canvas canvas, Size size) {
     final paint = Paint()..color = theme.background;
     canvas.drawRect(Offset.zero & size, paint);
 

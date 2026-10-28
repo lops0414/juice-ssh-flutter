@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:flutter/scheduler.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../debug/input_diag.dart';
@@ -170,6 +169,9 @@ class TerminalEngine {
     required int rows,
     int maxLines = 5000,
   }) async {
+    // 埋点：把日志 isolate 的端口**直接**交给引擎 isolate。
+    // 心跳与 emit 都从这里出去，不经过 UI isolate —— UI 卡死时它们照样在写。
+    final logPort = await InputDiag.engineLogPort();
     final patchPort = ReceivePort();
     final readyPort = ReceivePort();
     final isolate = await Isolate.spawn<_EngineBootstrap>(
@@ -180,6 +182,7 @@ class TerminalEngine {
         cols: cols,
         rows: rows,
         maxLines: maxLines,
+        logPort: logPort,
       ),
     );
     final commands = await readyPort.first as SendPort;
@@ -203,7 +206,6 @@ class TerminalEngine {
         rows: message.rows,
       );
       controller.add(message);
-      _logPatchFrame(message);
     });
     return TerminalEngine._(isolate, commands, controller);
   }
@@ -229,16 +231,6 @@ class TerminalEngine {
   /// @brief 回到实时跟随（滚回底部），后续输出会自动把窗口推着走。
   void scrollToBottom() => _commands.send(const _EngineCommand.tail());
 
-  /// @brief 埋点：补丁这一帧画完之后再记一条 `frame`。
-  ///
-  /// 只有在 `--dart-define=INPUT_DIAG=true` 时才有开销（关闭时第一步就返回）。
-  static void _logPatchFrame(ScreenPatch patch) {
-    if (!InputDiag.diag) return;
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      InputDiag.patchFrame(patch.seq, patch.cols, patch.rows);
-    });
-  }
-
   /// @brief 停止引擎 isolate。
   void dispose() {
     _commands.send(const _EngineCommand.dispose());
@@ -255,10 +247,12 @@ class _EngineBootstrap {
     required this.cols,
     required this.rows,
     required this.maxLines,
+    this.logPort,
   });
 
   final SendPort patchPort;
   final SendPort readyPort;
+  final SendPort? logPort;
   final int cols;
   final int rows;
   final int maxLines;
@@ -308,6 +302,31 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
   var lastEmitMicros = 0;
   Timer? emitTimer;
   var pendingDirty = false;
+
+  // 日志 isolate 的端口（没开埋点时是 null，下面整段都是零开销）。
+  final logPort = bootstrap.logPort;
+
+  // 心跳：每 100ms 一条 `hb`，**直接**发给日志 isolate，不经过 UI isolate。
+  //
+  // 判读口径：`hb` 连续而 UI 侧 `input`/`send`/`recv`/`paint` 断开 = UI 线程被
+  // 堵死；反过来 `hb` 自己出现缺口 = 引擎 isolate 被同步解析占住了（xterm 的
+  // `Terminal.write` 是同步的），两种"卡"第一次能分开。
+  Timer? heartbeatTimer;
+  if (logPort != null) {
+    heartbeatTimer = Timer.periodic(InputDiag.heartbeatInterval, (_) {
+      logPort.send(<Object?>[
+        'hb',
+        'src',
+        'engine',
+        'seq',
+        seq,
+        'cols',
+        cols,
+        'rows',
+        rows,
+      ]);
+    });
+  }
 
   /// @brief 实时跟随时的窗口起始行（缓冲区末尾往前 `rows` 行）。
   int liveStart() => (terminal.buffer.lines.length - rows).clamp(
@@ -387,6 +406,17 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
             : 0,
       ),
     );
+    // `emit` 也直接发给日志 isolate：`emit` / `recv` / `paint` 三段对账，才能
+    // 分清"补丁根本没发出来"和"发出来了但没画"。
+    logPort?.send(<Object?>[
+      'emit',
+      'seq',
+      seq,
+      'rows',
+      current.length - firstDirty,
+      'full',
+      full ? 1 : 0,
+    ]);
     lastEmitMicros = emitClock.elapsedMicroseconds;
   }
 
@@ -437,6 +467,7 @@ Future<void> _engineMain(_EngineBootstrap bootstrap) async {
         pinnedStart = null;
         emit(full: true);
       case 'dispose':
+        heartbeatTimer?.cancel();
         commandPort.close();
         return;
     }

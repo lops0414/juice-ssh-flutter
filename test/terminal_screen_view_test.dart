@@ -110,4 +110,64 @@ void main() {
     expect(controller.rows, ['x', 'y']);
     expect(controller.cols, 40);
   });
+
+  testWidgets('绘制计数器把 paint 与补丁 seq 对上，同一 seq 重绘标 dup', (tester) async {
+    final controller = TerminalScreenController();
+    controller.applyPatch(
+      const ScreenPatch(
+        cols: 20,
+        rows: 3,
+        cursorX: 1,
+        cursorY: 0,
+        firstDirtyRow: 0,
+        dirtyRows: ['hello', r'$ ls', ''],
+        full: true,
+        seq: 7,
+      ),
+    );
+    expect(controller.seq, 7);
+    expect(controller.dirtyRows, 3);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            height: 200,
+            child: TerminalScreenView(controller: controller, theme: theme()),
+          ),
+        ),
+      ),
+    );
+
+    final counters = controller.paintCounters;
+    expect(counters.lastSeq, 7, reason: 'paint 必须带上这一帧的补丁 seq');
+    expect(counters.paints, greaterThanOrEqualTo(1));
+    expect(counters.logged, 1, reason: '一帧最多一条 paint 日志');
+
+    // 没有新补丁，只因为光标可见性变化重绘：同一个 seq 第二次被画 → dup。
+    controller.cursorVisible = false;
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(counters.lastSeq, 7);
+    expect(counters.duplicates, 1);
+    expect(counters.lastDup, isTrue);
+
+    // 新补丁：seq 前进、脏行数跟着换。
+    controller.applyPatch(
+      const ScreenPatch(
+        cols: 20,
+        rows: 3,
+        cursorX: 2,
+        cursorY: 1,
+        firstDirtyRow: 1,
+        dirtyRows: [r'$ pwd'],
+        full: false,
+        seq: 8,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(counters.lastSeq, 8);
+    expect(counters.lastDirtyRows, 1);
+    expect(counters.lastDup, isFalse);
+  });
 }
