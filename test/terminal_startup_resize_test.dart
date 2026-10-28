@@ -25,6 +25,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
       settleDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
 
@@ -67,6 +68,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
       settleDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
     terminal.resize(51, 53);
@@ -87,6 +89,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
       settleDelay: _settle,
+      keyboardDelay: _settle,
     );
     final settled = await terminal.waitForFirstSettle(
       timeout: const Duration(milliseconds: 40),
@@ -100,6 +103,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
       settleDelay: _settle,
+      keyboardDelay: _settle,
     );
     terminal.resize(51, 20);
     terminal.flushPendingResize(); // 启动阶段落定
@@ -142,10 +146,68 @@ void main() {
     expect(terminal.viewHeight, lessThan(20), reason: '可视行数必须让出键盘');
   });
 
+  test('发给 PTY 的行列数与网格严格一致（grid == pty）', () {
+    final calls = <List<int>>[];
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: _startup,
+      settleDelay: _settle,
+      keyboardDelay: _settle,
+      onResize: (w, h, pw, ph) => calls.add(<int>[w, h]),
+    );
+
+    terminal.resize(51, 24);
+    terminal.flushPendingResize();
+    // 回调参数就是新的网格尺寸（xterm 先调 onResize 再写 _viewHeight）。
+    expect(calls.last, <int>[terminal.viewWidth, terminal.viewHeight]);
+    expect(calls.last, <int>[51, 24]);
+
+    terminal.resize(51, 18); // 键盘弹出
+    terminal.flushPendingResize();
+    expect(calls.last, <int>[terminal.viewWidth, terminal.viewHeight]);
+    expect(calls.last, <int>[51, 18]);
+
+    terminal.resize(106, 12); // 转屏
+    terminal.flushPendingResize();
+    expect(calls.last, <int>[terminal.viewWidth, terminal.viewHeight]);
+    expect(calls.last, <int>[106, 12]);
+
+    // 每一次都严格等于当次应用后的网格，没有 24→48 这种翻倍。
+    expect(calls.length, 3);
+  });
+
+  test('键盘弹出：键位条与软键盘相隔一段时间，也只结算 1 次', () async {
+    final terminal = ReflowOnSettleTerminal(
+      startupDelay: const Duration(milliseconds: 30),
+      settleDelay: const Duration(milliseconds: 20),
+      keyboardDelay: const Duration(milliseconds: 150),
+    );
+    terminal.resize(51, 30);
+    terminal.flushPendingResize();
+    expect(terminal.appliedResizeCount, 1);
+
+    // 键位条出现。
+    terminal.resize(51, 28);
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    // 已经超过转屏用的 20ms，但仍在键盘合并窗口内：不结算。
+    expect(terminal.appliedResizeCount, 1, reason: '键位条不该单独结算');
+
+    // 软键盘随后弹出（真机 3102 里两者相隔 477ms）。
+    terminal.resize(51, 20);
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    expect(terminal.appliedResizeCount, 1, reason: '软键盘不该立刻结算');
+
+    // 合并窗口过后：一次结算，落在最终尺寸。
+    await Future<void>.delayed(const Duration(milliseconds: 160));
+    expect(terminal.appliedResizeCount, 2, reason: '一次键盘弹出只该 1 次 resize');
+    expect(terminal.viewHeight, 20);
+    expect(terminal.viewportSettled, isTrue);
+  });
+
   test('启动落定之后就不再等：waitForFirstSettle 立即返回 true', () async {
     final terminal = ReflowOnSettleTerminal(
       startupDelay: _startup,
       settleDelay: _settle,
+      keyboardDelay: _settle,
     );
     terminal.resize(51, 40);
     terminal.flushPendingResize();

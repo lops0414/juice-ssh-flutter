@@ -74,6 +74,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
       startupDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
 
@@ -125,6 +126,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
       startupDelay: _settle,
+      keyboardDelay: _settle,
     );
     terminal.resize(51, 20);
     await _waitSettled();
@@ -154,6 +156,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
       startupDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
 
@@ -208,6 +211,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
       startupDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
     terminal.resize(51, 20);
@@ -230,6 +234,7 @@ void main() {
     final terminal = ReflowOnSettleTerminal(
       settleDelay: _settle,
       startupDelay: _settle,
+      keyboardDelay: _settle,
       onResize: pty.record,
     );
     terminal.resize(51, 20);

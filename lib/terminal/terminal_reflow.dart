@@ -59,6 +59,7 @@ class ReflowOnSettleTerminal extends Terminal {
     super.onTitleChange,
     this.settleDelay = const Duration(milliseconds: 160),
     this.startupDelay = const Duration(milliseconds: 320),
+    this.keyboardDelay = const Duration(milliseconds: 520),
     this.minColumns = 20,
     this.minRows = 5,
   }) : super(reflowEnabled: false);
@@ -70,6 +71,14 @@ class ReflowOnSettleTerminal extends Terminal {
   ///
   /// 比 [settleDelay] 长：IME 动画大约 250ms，期间 `viewInsets` 一直在变。
   final Duration startupDelay;
+
+  /// 仅高度变化（软键盘 / 键位条起落）时的静默时长。
+  ///
+  /// 键位条先出现、软键盘随后再弹，两者可能相隔 400ms 以上；若沿用转屏的
+  /// [settleDelay]，同一次键盘弹出会被结算两次（真机 3102 日志里 `applied #2`
+  /// 与 `applied #3` 相隔 477ms 就是这个）。这里用更长的合并窗口，把
+  /// "键位条 + IME 动画"当成同一个 settle 周期。
+  final Duration keyboardDelay;
 
   /// 小于该列数视为旋转动画的中间态，直接忽略。
   final int minColumns;
@@ -171,9 +180,16 @@ class ReflowOnSettleTerminal extends Terminal {
     _pendingPixelHeight = pixelHeight;
 
     _settleTimer?.cancel();
-    // 启动阶段（键盘还在弹）要等更久，避免"键位条一次、软键盘再一次"。
-    _settleTimer = Timer(_startupDone ? settleDelay : startupDelay,
-        _applyPendingResize);
+    // 三段不同的静默窗口：
+    //  * 启动阶段（键位条 + IME 都在弹）：[startupDelay]；
+    //  * 仅高度变化（键盘起落）：[keyboardDelay]，把"键位条先出现、软键盘后出现"
+    //    合并成一次 settle；
+    //  * 宽度变化（转屏）：[settleDelay]，动画停下就立刻重排。
+    final heightOnly = newWidth == viewWidth;
+    final delay = !_startupDone
+        ? startupDelay
+        : (heightOnly ? keyboardDelay : settleDelay);
+    _settleTimer = Timer(delay, _applyPendingResize);
   }
 
   /// 取消尚未生效的 resize（会话销毁时调用）。

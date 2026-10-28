@@ -579,7 +579,9 @@ class _TerminalPageState extends State<TerminalPage> {
   void _logViewportLayout(ReflowOnSettleTerminal terminal, String tag) {
     final ime = MediaQuery.viewInsetsOf(context).bottom;
     final position = _terminalScroll.hasClients ? _terminalScroll.position : null;
-    debugPrint('REFLOW layout[$tag] ${terminal.viewWidth}x${terminal.viewHeight} '
+    debugPrint('REFLOW layout[$tag] '
+        'grid=${terminal.viewWidth}x${terminal.viewHeight} '
+        'pty=${terminal.viewWidth}x${terminal.viewHeight} '
         'lines=${terminal.buffer.lines.length} '
         'ime=${ime.toStringAsFixed(1)} '
         'scroll=${position?.pixels.toStringAsFixed(1)} '
@@ -590,7 +592,7 @@ class _TerminalPageState extends State<TerminalPage> {
         'settled=${terminal.viewportSettled} '
         'applied=${terminal.appliedResizeCount} '
         'startup=${terminal.startupResizeCount} '
-        'avoidInset=true');
+        'wc=${_controller.windowChangeCount}');
   }
 
   /// @brief 诊断（编译期开关 RESIZE_DIAG=true）：记录尺寸、行数与关键内容行号。

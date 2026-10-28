@@ -413,10 +413,12 @@ class TerminalSessionController extends ChangeNotifier {
       // 换行 / 重复提示符"。所以等第一次稳定布局落定（最多 600ms，后台会话没有
       // 布局回调时超时兜底），再用这个最终尺寸建 shell：PTY 与网格从第一帧起
       // 一致，启动全过程 0 个 window-change。
-      final settled = await terminal.waitForFirstSettle();
+      final settled = await terminal.waitForFirstSettle(
+        timeout: const Duration(milliseconds: 1200),
+      );
       if (kReflowDiag) {
-        debugPrint('REFLOW startup settled=$settled cols=$_columns '
-            'rows=$_rows windowChanges=$_windowChangeCount');
+        debugPrint('REFLOW shell opened with ${_columns}x$_rows '
+            '(settled=$settled) windowChanges=$_windowChangeCount');
       }
 
       final IsolateSshSession session;
@@ -640,8 +642,12 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _windowChangeCount++;
     if (kReflowDiag) {
+      // 回调参数**就是新的网格尺寸**：xterm 的 `Terminal.resize` 先调 `onResize`
+      // （terminal.dart:362）、再写 `_viewHeight`（:369），所以此刻读
+      // `terminal.viewHeight` 还是旧值。发给 PTY 的行列数与网格严格相等 ——
+      // 两者是同一次 resize 的同一组参数。
       debugPrint('REFLOW window-change #$_windowChangeCount '
-          '${width}x$height');
+          'grid=${width}x$height pty=${width}x$height');
     }
     session.resize(width, height,
         pixelWidth: pixelWidth, pixelHeight: pixelHeight);
