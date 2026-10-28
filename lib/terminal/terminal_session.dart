@@ -1130,6 +1130,15 @@ class TerminalSessionController extends ChangeNotifier {
     }
   }
 
+  /// @brief 翻转 Ctrl 待生效状态（新路径键位条直接调它，清单 1.6）。
+  ///
+  /// 老路径由 `handleKeyTag(KeyTag.ctrl)` 翻转；新路径的键位条不再经过旧
+  /// `Terminal`，所以把同样的翻转暴露出来，状态仍然只有这一份。
+  void toggleCtrl() => _setCtrlArmed(!_ctrlArmed);
+
+  /// @brief 翻转 Alt 待生效状态（新路径键位条直接调它，清单 1.6）。
+  void toggleAlt() => _setAltArmed(!_altArmed);
+
   /// @brief 设置 Ctrl 待生效状态并刷新界面高亮。
   void _setCtrlArmed(bool value) {
     _ctrlArmed = value;

@@ -109,6 +109,79 @@ void main() {
     expect(sent, <String>['echo_hello', '\x7f', '\r']);
   });
 
+  testWidgets('中文 IME 组合态：拼音 composing 期间一个字都不发，上屏后只发最终文本', (tester) async {
+    await pumpSurface(tester);
+    await tester.tap(find.byType(TerminalScreenView));
+    await tester.pump();
+
+    // 拼音输入中：整段编辑值 = 两空格哨兵 + 拼音，composing 覆盖拼音那一段。
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  ni',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 2, end: 4),
+      ),
+    );
+    await tester.pump();
+    expect(sent, isEmpty, reason: 'composing 期间不能把拼音字母发进 SSH');
+
+    // 继续敲：拼音变长，仍是组合态。
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  nihao',
+        selection: TextSelection.collapsed(offset: 7),
+        composing: TextRange(start: 2, end: 7),
+      ),
+    );
+    await tester.pump();
+    expect(sent, isEmpty, reason: '组合态里每一次增量回填都必须被拦下');
+
+    // 候选上屏：composing 结束，文本里换成最终汉字。
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  你好',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange.empty,
+      ),
+    );
+    await tester.pump();
+    expect(sent, <String>['你好'],
+        reason: '组合结束只发最终文本，且只发一次（不能把拼音也补发一遍）');
+
+    // 哨兵已复位：紧接着的普通输入仍然照常进发送端。
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  a',
+        selection: TextSelection.collapsed(offset: 3),
+      ),
+    );
+    await tester.pump();
+    expect(sent, <String>['你好', 'a']);
+  });
+
+  testWidgets('中文 IME 组合态：硬件键在 composing 期间被吞掉（不误发 Esc/方向键）',
+      (tester) async {
+    await pumpSurface(tester);
+    await tester.tap(find.byType(TerminalScreenView));
+    await tester.pump();
+
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  zhong',
+        selection: TextSelection.collapsed(offset: 7),
+        composing: TextRange(start: 2, end: 7),
+      ),
+    );
+    await tester.pump();
+    expect(sent, isEmpty);
+
+    // 组合态里按方向键：应交给输入法选候选，不能变成 CSI 发进 SSH。
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(focus.hasFocus, isTrue, reason: '方向键不能把焦点搬走');
+    expect(sent, isEmpty, reason: 'composing 期间方向键不能被翻译成 \\x1b[B 发出去');
+  });
+
   testWidgets('长按留给选区：不吃单击、也不顺带抢焦点', (tester) async {
     await pumpSurface(tester);
 

@@ -29,6 +29,7 @@ import 'engine/terminal_selection.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
+import 'key_tag_input.dart';
 import 'terminal_dismiss.dart';
 import 'terminal_tab_guard.dart';
 import 'terminal_pickers.dart';
@@ -779,15 +780,50 @@ class _TerminalPageState extends State<TerminalPage> {
         unawaited(_toggleSoftKeyboard());
         return;
     }
-    // 新引擎路径的 Tab：`handleKeyTag` 只把按键写进**旧的** xterm `Terminal`，
-    // 而新路径（`NEW_TERMINAL=true`）画的是 `newTerminalScreen`、发的是
-    // `sendText`，两条链路不互通 —— 用户实测"软键盘上按 Tab 弹不出 zsh 补全"
-    // 正是屏幕键位条上的 Tab 在新路径里空转。这里显式发 0x09。
-    if (_newTerminalActive && tag == KeyTag.tab) {
-      _sendInput('\t', 'key');
+    // 新引擎路径（清单 1.6）：键位条**所有**功能键都从 `_sendInput` 出去。
+    //
+    // 之前这里只有 Tab 一个特例，其余（Ctrl / Esc / 方向 / PgUp / PgDn /
+    // Home / End / Fn）都落到 `_controller.handleKeyTag(tag)`：它把按键写进
+    // **旧的** xterm `Terminal`，而新路径画的是 `newTerminalScreen`、发的是
+    // `sendText`。Ctrl 尤其明显 —— 它只翻旧 `Terminal` 的待生效状态，新路径
+    // 从 IME 接收器发出去的字符根本不经过那里，用户点了 Ctrl 再点键位条上的
+    // 组合键什么都不会变。所以这里显式翻表（`bytesForKeyTag`）再发。
+    if (_newTerminalActive) {
+      _handleEngineKeyTag(tag);
       return;
     }
     _controller.handleKeyTag(tag);
+    setState(() {});
+  }
+
+  /// @brief 新路径键位条：翻成字节串后走 `_sendInput`，修饰键仍是一次性的。
+  ///
+  /// 与老路径同语义的两处：
+  /// * `KeyTag.alt` **立刻**发一个 ESC 作为 meta 前缀，同时把 Alt 置为待生效；
+  /// * Ctrl / Alt 只作用于紧接的下一个键，发完就清掉（键位条要高亮回普通态）。
+  void _handleEngineKeyTag(int tag) {
+    switch (tag) {
+      case KeyTag.ctrl:
+        _controller.toggleCtrl();
+        setState(() {});
+        return;
+      case KeyTag.alt:
+        _controller.toggleAlt();
+        _sendInput('\x1b', 'key-alt');
+        setState(() {});
+        return;
+    }
+
+    final String? bytes = bytesForKeyTag(
+      tag,
+      terminalType: _controller.settings.terminalType,
+      ctrl: _controller.ctrlArmed,
+      alt: _controller.altArmed,
+    );
+    if (bytes != null && bytes.isNotEmpty) _sendInput(bytes, 'key');
+    if (_controller.ctrlArmed || _controller.altArmed) {
+      _controller.clearModifiers();
+    }
     setState(() {});
   }
 
