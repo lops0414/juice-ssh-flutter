@@ -16,6 +16,7 @@ import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
+import 'terminal_reflow.dart';
 import 'terminal_themes.dart';
 
 /// @brief 会话所处的阶段。
@@ -203,14 +204,15 @@ class TerminalSessionController extends ChangeNotifier {
   static const double fontSizeScale = 1.0;
 
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
-  late final Terminal terminal = Terminal(
+  ///
+  /// **要重排，但只重排一次**：转屏后内容按新宽度重新折行（用户实测原版
+  /// JuiceSSH 就是这样），但 reflow 只在尺寸稳定之后发生一次 ——
+  /// [ReflowOnSettleTerminal] 把 `TerminalView` 在布局里发来的连串 resize
+  /// （转屏动画约 30 次，含 `106x1` 这种退化尺寸）攒成一次。
+  /// 曾经关掉 `reflowEnabled` 修吞字，代价就是转屏后不重排；只对最终尺寸
+  /// reflow 可以两者兼得（详见该类文档）。
+  late final ReflowOnSettleTerminal terminal = ReflowOnSettleTerminal(
     maxLines: scrollbackLines,
-    // **不重排**：原版终端是 Android Terminal Emulator 的 emulatorview，
-    // `TerminalEmulator.setScreenSize()` 只把每行按新宽度裁/补，**从不重新折行**。
-    // xterm 默认会 reflow（合并被换行的行、再按新宽度重折），旋转时本地网格与
-    // 远端 shell 的重绘对不齐，历史行就被覆盖 —— 用户实测"转回竖屏 pwd 没了"。
-    // 关掉 reflow 后行为与原版一致：内容永不因旋转而丢失。
-    reflowEnabled: false,
     platform: TerminalTargetPlatform.android,
     onOutput: _handleTerminalOutput,
     onResize: _handleTerminalResize,
@@ -596,6 +598,11 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
+  ///
+  /// 现在这个回调只会**在尺寸稳定之后**被调用一次（[ReflowOnSettleTerminal]
+  /// 把转屏动画期间的连串尺寸攒成一次 resize），所以：一次旋转 = 一次 reflow
+  /// = 一个 `window-change`，远端 PTY 的宽度与本地网格始终一致，
+  /// 也不会再被几十个 `SIGWINCH` 逼着反复重绘提示符。
   void _handleTerminalResize(
     int width,
     int height,
@@ -814,6 +821,8 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 释放控制器：先断开会话，再交给父类销毁通知机制。
   @override
   Future<void> dispose() async {
+    // 还没生效的转屏 resize 一并取消：会话都拆了，不该再给远端发 window-change。
+    terminal.cancelPendingResize();
     await _teardown();
     super.dispose();
   }
