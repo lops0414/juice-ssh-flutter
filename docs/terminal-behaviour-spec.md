@@ -120,6 +120,28 @@ same prompt) and `BackgroundPrompt$a` (positive button). `TerminalEmulatorActivi
 `a()` (disconnect); the exact button->listener wiring lives in `BackgroundPrompt$a/$b/$c` bodies,
 which were not read line by line.
 
+### 1.4 Exiting must not wait for cleanup (implementation rule)
+
+原版点完按钮走 `finish()`，清理动作（断开连接、保存状态）由系统在 Activity 销毁链路里处理，
+**用户感知到的第一件事是页面消失**。我们的实现必须遵守同样的顺序：
+
+* 点「否」（以及「是」）之后**先** `Navigator.pop`，让终端页立刻退出；
+* 会话断开、PTY/SSH 清理、状态落盘一律放在 `pop` **之后**执行（`unawaited(...)`），
+  不允许在 `pop` 之前 `await` 任何清理动作；
+* 需要的结果状态在 `pop` 之前用局部变量捕获，避免"提前 pop 导致状态丢失"；
+* 验收口径：从点按到主界面首个绘制帧 **≤ 50 ms**，与洪峰返回指标同一口径，
+  用 diag 日志的 `dismiss t=no` → `home_frame` 两条时间戳相减取数。
+
+依据：用户实测「刷屏后按返回，点『否』回主界面被阻塞、不是立即返回」，
+根因正是「否」分支里 `await` 了清理才 `Navigator.pop`。
+
+**归属订正（不要误读）**：这个缺陷**在新旧两条路径上同时存在**，不是 isolate 改造引入的回归。
+用户原话「老路径也是点『否』阻塞」，且这条抱怨在改造开始之前就有（最初表述是
+"tree 刷屏时返回上一级没有立即退出，必须逻辑交互为优先"）。代码佐证：`ddb8345` 的
+`terminal_page.dart` 只有**唯一一个** `PopScope → _handleBackPressed`，新旧路径共用，
+`if (choice == 'no') { …; await SessionHost.instance.close(id); }` 之后才 `Navigator.pop()`。
+因此：修要修共用的那一处；验收要两条路径各测一次；不要按"新路径回归"去二分定位。
+
 ---
 
 ## 2. Multiple sessions / tabs
