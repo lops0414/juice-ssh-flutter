@@ -14,6 +14,7 @@ import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
+import 'keyboard_stability.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
 import 'terminal_reflow.dart';
@@ -245,6 +246,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// 尺寸建立；此后一次转屏应当只 +1。
   int _windowChangeCount = 0;
 
+  /// @brief 点"连接"的时刻：用于度量"点连接 → 出现提示符"的毫秒数。
+  DateTime? _connectStartedAt;
+
+  bool _firstOutputLogged = false;
+
   /// @brief 真正发给远端的 `window-change` 次数。
   int get windowChangeCount => _windowChangeCount;
 
@@ -407,19 +413,21 @@ class TerminalSessionController extends ChangeNotifier {
         notifyListeners();
       }
 
-      // 启动阶段先冻结尺寸：进会话时 Hacker's Keyboard 键位条、手机软键盘会先后
-      // 把可视区改小几次。如果这时已经建好 shell，每一次变化都是一个
-      // `window-change`，远端 zsh 就重绘一次提示符 —— 真机上就是"多出来的
-      // 换行 / 重复提示符"。所以等第一次稳定布局落定（最多 600ms，后台会话没有
-      // 布局回调时超时兜底），再用这个最终尺寸建 shell：PTY 与网格从第一帧起
-      // 一致，启动全过程 0 个 window-change。
-      final settled = await terminal.waitForFirstSettle(
-        timeout: const Duration(milliseconds: 1200),
-      );
-      if (kReflowDiag) {
-        debugPrint('REFLOW shell opened with ${_columns}x$_rows '
-            '(settled=$settled) windowChanges=$_windowChangeCount');
+      // **不再等布局稳定再建连**：那会把建 shell 整体推迟 320~1200ms，进终端
+      // 明显变慢（用户报的回归）。改为用上一次稳定后的行列数（[StartupGridCache]）
+      // 立刻建 shell：同一台设备同一方向的行列数基本不变，所以启动阶段正常情况下
+      // 仍是 **0 个 window-change**；万一首帧尺寸与预测不同，落定时补 1 次
+      // （位于启动阶段内，允许 1 次）。预测值只用过一次，之后由真实落定刷新。
+      final predicted = StartupGridCache.instance;
+      if (predicted.primed) {
+        _columns = predicted.columns;
+        _rows = predicted.rows;
       }
+      if (kReflowDiag) {
+        debugPrint('REFLOW shell open cols=$_columns rows=$_rows '
+            'predicted=${predicted.primed} waitMs=0');
+      }
+      _connectStartedAt = DateTime.now();
 
       final IsolateSshSession session;
       session = await IsolateSshSession.open(
@@ -440,6 +448,12 @@ class TerminalSessionController extends ChangeNotifier {
         mdnsAddress: MdnsResolver.lookupCached(connection.address),
       );
       DiagProbe.mark('ssh connect returned');
+      if (kReflowDiag) {
+        final started = _connectStartedAt;
+        final ms = started == null ? -1 : DateTime.now().difference(started).inMilliseconds;
+        debugPrint('REFLOW shell opened +${ms}ms cols=$_columns rows=$_rows '
+            'windowChanges=$_windowChangeCount');
+      }
 
       _session = session;
       _state = TerminalSessionState.connected;
@@ -590,6 +604,16 @@ class TerminalSessionController extends ChangeNotifier {
     final session = _session;
     if (session == null || _state != TerminalSessionState.connected) return;
 
+    // "点连接 → 出现提示符"的毫秒数（AGENTS.md 的度量口径）。
+    final startedAt = _connectStartedAt;
+    if (!_firstOutputLogged && startedAt != null && data.trim().isNotEmpty) {
+      _firstOutputLogged = true;
+      if (kReflowDiag) {
+        debugPrint('REFLOW first-output '
+            '+${DateTime.now().difference(startedAt).inMilliseconds}ms');
+      }
+    }
+
     if (_deviceAttributesAnswer.hasMatch(data)) {
       return;
     }
@@ -634,6 +658,8 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
+    // 记住这次稳定尺寸，下次连接直接用（启动阶段不等待布局）。
+    StartupGridCache.instance.remember(width, height);
     final session = _session;
     if (session == null) {
       // 启动阶段：shell 通道还没建，这一次落定会直接用来创建 PTY，

@@ -29,6 +29,7 @@ import 'terminal_pickers.dart';
 import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
+import 'keyboard_stability.dart';
 import 'terminal_reflow.dart';
 import 'terminal_session.dart';
 
@@ -158,6 +159,32 @@ class _TerminalPageState extends State<TerminalPage> {
   /// "键盘弹出时内容先抬升再回原位"这类跳动发生在**布局几何**上，滚动偏移一直
   /// 是 0，只能靠逐帧的全局矩形看出来。
   final GlobalKey _terminalViewKey = GlobalKey();
+
+  /// @brief 键盘可视区稳定器：用缓存终值让"第一帧就跳到位"。
+  final StableKeyboardInsets _keyboardInsets = StableKeyboardInsets();
+
+  /// @brief 输入法显示去重：一次用户动作只允许一次 `TextInput.show`。
+  final KeyboardShowGuard _kbdShowGuard = KeyboardShowGuard();
+
+  /// 本帧生效的键盘高度（诊断用）。
+  double _lastEffectiveInset = 0;
+
+  /// @brief 本帧就该生效的键盘高度。
+  ///
+  /// 用户要的语义："动画一开始就用终值一次性跳到位"。第一次弹键盘时还没有缓存，
+  /// 只能先跟随动画，停下后把终值记住；之后每次弹起/收起，第一帧就用缓存值
+  /// 直接切到终态 —— `viewInsets` 随后怎么动画都不再影响布局。
+  double _stableKeyboardHeight(BuildContext context) {
+    final raw = MediaQuery.viewInsetsOf(context).bottom;
+    final effective = _keyboardInsets.resolve(raw);
+    _lastEffectiveInset = effective;
+    if (kReflowDiag && (effective - raw).abs() > 0.5) {
+      debugPrint('REFLOW ime raw=${raw.toStringAsFixed(1)} '
+          'eff=${effective.toStringAsFixed(1)} '
+          'cached=${_keyboardInsets.cached.toStringAsFixed(1)}');
+    }
+    return effective;
+  }
 
   /// @brief 用户当前是否贴在底部（没在翻历史）。
   ///
@@ -597,6 +624,7 @@ class _TerminalPageState extends State<TerminalPage> {
         'w=${box?.size.width.toStringAsFixed(1)} '
         'lines=${terminal.buffer.lines.length} '
         'ime=${ime.toStringAsFixed(1)} '
+        'imeEff=${_lastEffectiveInset.toStringAsFixed(1)} '
         'kbd=${ime > 0} '
         'scroll=${position?.pixels.toStringAsFixed(1)} '
         'max=${position?.maxScrollExtent.toStringAsFixed(1)} '
@@ -720,6 +748,18 @@ class _TerminalPageState extends State<TerminalPage> {
     // 一旦终端页聚焦键盘输入，OPPO 的 `OplusSecurityInputMethod` 会盖上来，
     // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
     if (DiagProbe.noKeyboardFocus) return;
+    // 一次用户动作只允许一次 `TextInput.show`：旧实现为了修"键盘弹着打不进字"，
+    // 在首次 show 之后 600ms 又 requestFocus + show 一次，真机上就是键盘
+    // "弹两次"（`mInputShown` false→true→false→true）。现在按时间窗 + 可见性去重。
+    if (!_kbdShowGuard.allow(
+      alreadyVisible: _softKeyboardVisible &&
+          MediaQuery.viewInsetsOf(context).bottom > 0,
+    )) {
+      if (kReflowDiag) {
+        debugPrint('REFLOW kbdshow skipped n=${_kbdShowGuard.count}');
+      }
+      return;
+    }
     _softKeyboardVisible = true;
     _terminalFocus.requestFocus();
     // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
@@ -729,19 +769,18 @@ class _TerminalPageState extends State<TerminalPage> {
     // 只 `requestFocus()` 不够：`TerminalView` 在连接期刚重建过，焦点节点可能仍是
     // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 键盘显示着、打字没反应。
     // 所以先 `unfocus()` 再 `requestFocus()`，强制走一次 attach，然后才要求显示输入法。
+    // 这一次 attach 同时兼作旧实现里"再补一次点击"的作用，所以只需要一次 show。
     _terminalFocus.unfocus();
     await Future<void>.delayed(const Duration(milliseconds: 60));
     _terminalFocus.requestFocus();
     await Future<void>.delayed(const Duration(milliseconds: 120));
-    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-    // 用户实测：连上后键盘自动弹出，但这时**打字没反应**，点一下屏幕（重新触发焦点）
-    // 就能打字了 —— 说明"弹出输入法"与"文本输入客户端真正挂上"之间存在时序差。
-    // 这里在弹出之后再补一次 focus + show，等价于用户那一下点击，用户就不必再点。
-    await Future<void>.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
-    _terminalFocus.requestFocus();
-    await Future<void>.delayed(const Duration(milliseconds: 80));
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+    _kbdShowGuard.markShown();
+    if (kReflowDiag) {
+      debugPrint('REFLOW kbdshow n=${_kbdShowGuard.count} '
+          'visible=$_softKeyboardVisible');
+    }
   }
 
   /// @brief 处理快捷键盘按键：功能键页开关、软键盘开关、其余交给会话发键。
@@ -1093,6 +1132,11 @@ class _TerminalPageState extends State<TerminalPage> {
         // 整片底色是 `#254E59`（= 主题背景 + 12% 白），动作按钮
         // `[985,138][1080,264]` 是**浮在终端上**的。所以这里让 body 伸到
         // AppBar 后面，并把 AppBar 做成全透明。
+        // 键盘起落由我们自己按"缓存终值"处理（见 `_stableKeyboardHeight`）：
+        // 弹起/收起的**第一帧**就跳到终值，动画期间布局完全不动。
+        // 所以这里关掉 Scaffold 自带的"跟随 viewInsets 动画改 body 高度"，
+        // 否则就是一边动画一边跟，用户看到的仍是一次抬升。
+        resizeToAvoidBottomInset: false,
         extendBodyBehindAppBar: true,
         appBar: AppBar(
           backgroundColor: Colors.transparent,
@@ -1562,7 +1606,13 @@ class _TerminalPageState extends State<TerminalPage> {
               // 视口尺寸变化（旋转屏幕、键位条切换、软键盘起落）后重新贴底。
               // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
               // 那时 xterm 才算完新的行列数。
-              final size = Size(constraints.maxWidth, constraints.maxHeight);
+              // 键盘可视区：**第一帧就用缓存的终值跳到位**，动画期间这个值不变，
+              // 所以终端可视区与网格一帧到位、没有过渡帧、也没有回落。
+              final keyboardInset = _stableKeyboardHeight(context);
+              final size = Size(
+                constraints.maxWidth,
+                math.max(0.0, constraints.maxHeight - keyboardInset),
+              );
               // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
               // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
               // 滚到底时首行不会再被切成半行（真机横屏上那截"脏字"就是它）。
