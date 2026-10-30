@@ -324,10 +324,21 @@ class ReflowingTerminal extends Terminal {
         oldWidth >= minColumns &&
         oldHeight >= minRows;
 
-    // 只有"宽度真的变了"才重排：单纯高度变化（键盘显隐）由 xterm 走
-    // 截断/补行，原版 `UnicodeTranscript.resize` 在列数不变时也是只调行数。
+    // **宽度变了，或者高度变小**，都必须先 capture 再重建。
+    //
+    // 原来只判 `widthChanged`（键盘显隐=纯高度变化就走 xterm 自己的
+    // `Buffer.resize`），理由是"原版在列数不变时也只调行数"。但 xterm 的
+    // `Buffer.resize` 缩小时会**直接把顶部行从 `lines` 里删掉**，而这个 buffer
+    // 没有 scrollback 余量（`lines.length == viewHeight`），于是内容真丢：
+    // 实测竖屏 51x41 弹键盘变 51x14，`chars` 从 491 掉到 343，连按几次
+    // 键盘后只剩 69。capture→rebuild 会把超出行数的部分留在 `lines` 里
+    // （viewHeight 变小、scrollBack 变大），内容不再丢。
+    //
+    // 高度**变大**不需要重建：xterm 只会补空行，没有内容风险。
+    final needsReflow =
+        (widthChanged || newHeight < oldHeight) && usable;
     final snapshot =
-        (widthChanged && usable) ? TerminalReflow.capture(mainBuffer) : null;
+        needsReflow ? TerminalReflow.capture(mainBuffer) : null;
 
     super.resize(newWidth, newHeight, pixelWidth, pixelHeight);
 
@@ -339,6 +350,9 @@ class ReflowingTerminal extends Terminal {
         ReflowDiag.log(
           'reflow cols=${stats.oldCols}->${stats.newCols} '
           'logical=${stats.logicalLines} physical=${stats.physicalLines} '
+          // 缓冲总行数：反复转屏时若它单调增长，就是"越转越丢"的典型病因，
+          // 所以每一次 reflow 都打出来对账。
+          'bufferLines=${mainBuffer.lines.length} '
           'chars=${stats.beforeChars}->${stats.chars} '
           'nowrapHash=${stats.beforeHash}->${stats.nowrapHash} '
           'intact=${stats.intact}',

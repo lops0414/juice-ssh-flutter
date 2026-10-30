@@ -1084,7 +1084,12 @@ class _TerminalPageState extends State<TerminalPage> {
     // **真正的状态栏高度**。必须在这里（Scaffold 之外）取：Scaffold 会给 body 的
     // MediaQuery 里再叠加一个 AppBar 高度，body 内读到的 `padding.top` 是
     // 状态栏 + 56 —— 本页实测 104.8dp，而真正的状态栏只有 48.8dp。
-    final topInset = MediaQuery.paddingOf(context).top;
+    //
+    // 用 `viewPadding` 而不是 `padding`：后者会被 `viewInsets` 影响，转屏那一帧
+    // 先给 0、下一帧才给 48.8dp（实测横屏 107 列时 19 行 → 13 行 → 19 行，
+    // 一次转屏变成 2 个 window-change）。`viewPadding` 不受键盘影响，转屏首帧
+    // 就是正确值。
+    final topInset = MediaQuery.viewPaddingOf(context).top;
 
     // ---------------------------------------------------------- 键盘几何 --
     //
@@ -1119,7 +1124,16 @@ class _TerminalPageState extends State<TerminalPage> {
     const double keyRowReserve = 196;
     final bool keyRowFits =
         media.size.height - topInset - imeTarget >= keyRowReserve;
-    final bool keyRowVisible = _popupKeyboardVisible && keyRowFits;
+    // 键位条必须与"键盘终值"同帧出现（用 `imeTarget`，不是 `rawIme`）：
+    // * 它和终端在同一个 Column 里，占 70dp。若等到 `rawIme > 0` 才出现，
+    //   终端会先按"只有键盘"的高度排一次（实测 51x48 → 51x21），键位条出现后
+    //   再排一次（→ 51x14）—— 一次弹键盘两个 window-change，启动那次也一样
+    //   （`kbdshow n=1 grid=51x21` 之后紧跟 `window-change #1 51x14`）。
+    // * 键盘收起时 `imeTarget` 立即归 0，键位条同步消失，底下不留空条。
+    // 预测失准（预计要弹但实际没弹）最多换来 1 次补偿 window-change，
+    // 符合"预测 + 最多补 1 次"的口径。
+    final bool keyRowVisible =
+        _popupKeyboardVisible && keyRowFits && imeTarget > 1.0;
     // 键盘动画还没结算（首次使用、没有缓存高度时）就再排一帧读 insets。
     // 只在"无缓存/缓存失配"的这一次键盘弹出期间发生，结算完立刻停。
     if (ImeGeometry.needsFollowUp) _scheduleImeFollowUp();
