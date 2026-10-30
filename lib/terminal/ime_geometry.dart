@@ -117,6 +117,25 @@ class ImeGeometry {
 
     // 键盘不在显示：布局用 0（终端占满可用高度）。缓存保留，供下次弹出预测。
     if (!positive) {
+      // **转屏瞬间的 insets 归零不是"用户收起键盘"**：Android 在配置变化时
+      // 会先收掉 IME、转屏完成后再弹回来（实测竖→横：insets 归零 → 1.3s 后
+      // 又回到 237dp）。若这时把几何归零，就会多出一次 resize（行数 29→5），
+      // 用户看到的是"键盘闪一下 + 多一个提示符"。
+      //
+      // 判据：方向变了、且上一帧键盘是显示着的 → 保持键盘显示态，几何用
+      // 新方向的缓存（没有缓存就沿用旧值），等 insets 回来再结算。
+      if (landscape != _activeLandscape && _positive) {
+        _activeLandscape = landscape;
+        _active = cachedValue > 0 ? cachedValue : _active;
+        _lastRaw = raw;
+        _corrections = 0;
+        needsFollowUp = true;
+        ReflowDiag.log(
+          'ime[rotate] cached=${cachedValue.toStringAsFixed(1)} '
+          'hold=${_active.toStringAsFixed(1)}',
+        );
+        return _active;
+      }
       final predicted = keyboardExpected ? cachedValue : 0.0;
       if (predicted != _active || landscape != _activeLandscape) {
         _active = predicted;

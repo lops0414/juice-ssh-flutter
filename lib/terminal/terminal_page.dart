@@ -139,6 +139,17 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `Toggle Keyboard` 键维护的软键盘显隐状态（理由见 `_toggleSoftKeyboard`）。
   bool _softKeyboardVisible = false;
 
+  /// @brief 是否**预期**系统输入法此刻占着屏幕（决定要不要预留键盘高度）。
+  ///
+  /// 与 [_softKeyboardVisible] 的区别：后者用于"要不要再调一次 `TextInput.show`"，
+  /// 这个是给**几何**用的预测。初始为 true —— 原版连上终端就自动顶出输入法，
+  /// 所以建 shell 时就要按"含键盘终值"的尺寸建，否则键盘真弹出来时会多一个
+  /// `window-change`（用户看到第二个提示符）。
+  ///
+  /// 手动收起键盘（`Toggle Keyboard`）时必须同步置 false，否则键盘收起了、
+  /// 布局却仍预留一块键盘高度的空白 —— 就是用户说的"键位条下面有空条"。
+  bool _keyboardExpected = true;
+
   /// @brief 上一次看到的会话状态，用来识别"刚连上"这个瞬间。
   ///
   /// 上一次看到的会话状态，用来识别"刚连上"这个瞬间（原版连上就自动弹输入法）。
@@ -546,11 +557,14 @@ class _TerminalPageState extends State<TerminalPage> {
     final visible = await JuiceSystemUi.isImeVisible() ?? _softKeyboardVisible;
     if (visible) {
       _softKeyboardVisible = false;
+      // 手动收起键盘：几何也要跟着放掉预留高度，否则键位条下面留一条空白。
+      _keyboardExpected = false;
       _terminalFocus.unfocus();
       await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     } else {
       // 原生侧说不可见，但 Dart 记账可能还是 true（用户用系统手势划过键盘）：
       // 用 force 允许重弹，否则这个键会"点了没反应"。
+      _keyboardExpected = true;
       await _showSoftKeyboard(force: true);
     }
   }
@@ -692,6 +706,7 @@ class _TerminalPageState extends State<TerminalPage> {
     // （系统手势把键盘划下去之后，Dart 侧记账仍是 true，必须允许重弹）。
     if (_softKeyboardVisible && !force) return;
     _softKeyboardVisible = true;
+    _keyboardExpected = true;
     _kbdShowCount++;
     ReflowDiag.log('kbdshow n=$_kbdShowCount grid=${_controller.terminal.viewWidth}'
         'x${_controller.terminal.viewHeight}');
@@ -1004,7 +1019,14 @@ class _TerminalPageState extends State<TerminalPage> {
     /// 什么时候消失，任何 await 都不能排在它前面。
     void popPage() {
       if (!mounted) return;
+      // 验收 5 的口径：点按钮 → **主界面首帧** ≤ 50ms。
+      // 这里量的是"同步 pop"到"下一帧绘制完成"的间隔。
+      final watch = Stopwatch()..start();
+      ReflowDiag.log('dismiss pop');
       Navigator.of(context).pop();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        ReflowDiag.log('home_frame +${watch.elapsedMilliseconds}ms');
+      });
     }
 
     if (choice == 'no') {
@@ -1019,6 +1041,8 @@ class _TerminalPageState extends State<TerminalPage> {
       dismissThenCleanup(
         pop: popPage,
         cleanup: () => SessionHost.instance.close(widget.connection.id),
+        trace: (event, micros) =>
+            ReflowDiag.log('dismiss $event +${micros ~/ 1000}ms'),
       );
       return;
     }
@@ -1030,6 +1054,10 @@ class _TerminalPageState extends State<TerminalPage> {
 
   /// @brief 是否已经排过一次"读 insets 的下一帧"。
   bool _followUpScheduled = false;
+
+  /// @brief 上一帧记录过的视觉位移 / 原始 insets（只在变化时打点）。
+  double _loggedShift = 0;
+  double _loggedRaw = -1;
 
   /// @brief 排一帧再读一次 insets（键盘动画结算用）。
   ///
@@ -1070,9 +1098,9 @@ class _TerminalPageState extends State<TerminalPage> {
     final rawIme = media.viewInsets.bottom;
     // 原版连上终端就自动顶出输入法，所以"连接中/已连接"都按"会弹键盘"预测：
     // 建 shell 时就用含键盘终值的几何，启动阶段才有机会做到 0 个 window-change。
-    final keyboardExpected =
-        _controller.state == TerminalSessionState.connecting ||
-            _controller.state == TerminalSessionState.connected;
+    final keyboardExpected = _keyboardExpected &&
+        (_controller.state == TerminalSessionState.connecting ||
+            _controller.state == TerminalSessionState.connected);
     final imeTarget = ImeGeometry.update(
       raw: rawIme,
       landscape: landscape,
@@ -1082,6 +1110,19 @@ class _TerminalPageState extends State<TerminalPage> {
     // 键盘动画还没结算（首次使用、没有缓存高度时）就再排一帧读 insets。
     // 只在"无缓存/缓存失配"的这一次键盘弹出期间发生，结算完立刻停。
     if (ImeGeometry.needsFollowUp) _scheduleImeFollowUp();
+
+    // 视觉位移序列（"平滑跟手"的可数证据）：位移必须随 insets 连续变化，
+    // 而不是从 0 直接跳到终值。只在变化超过 0.5dp 时打一行，避免刷屏。
+    if ((visualShift - _loggedShift).abs() > 0.5 ||
+        (rawIme - _loggedRaw).abs() > 0.5) {
+      _loggedShift = visualShift;
+      _loggedRaw = rawIme;
+      ReflowDiag.log(
+        'kbdshift raw=${rawIme.toStringAsFixed(1)} '
+        'target=${imeTarget.toStringAsFixed(1)} '
+        'shift=${visualShift.toStringAsFixed(1)}',
+      );
+    }
 
     return PopScope(
       canPop: false,
@@ -1455,6 +1496,10 @@ class _TerminalPageState extends State<TerminalPage> {
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
+      // 点终端同时会把焦点要回来（`TerminalView` 自己 requestFocus），
+      // 系统会重新顶出输入法 —— 所以几何要重新按"键盘会显示"预留。
+      _keyboardExpected = true;
+      _softKeyboardVisible = true;
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
       return;
     }

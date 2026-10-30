@@ -57,6 +57,16 @@ if '--many-lines' in sys.argv:
 _BURST_LINES = 0
 # pty 的列数（`--screen` 铺满屏画面时按它对齐，由 pty 请求填进来）。
 _PTY_COLS = 80
+
+# `--long-line`：在样本后加一行 205 字符的长行，用来验证**转屏 reflow**。
+# 竖屏 87 列会折成 3 行、横屏 184 列折成 2 行 —— 折行数量随列宽变化，
+# 就是"按新列宽重新折行"的直接证据（旧实现会维持 87 列的折法，右侧留白）。
+if '--long-line' in sys.argv:
+    BANNER += 'LONG ' + '0123456789' * 20 + '\r\n'
+
+# 收到的 window-change（= 一次 SIGWINCH）累计次数，见
+# `check_channel_window_change_request`。验收要求"一次用户动作最多 1 个"。
+_WC = 0
 if '--burst' in sys.argv:
     _BURST_LINES = int(sys.argv[sys.argv.index('--burst') + 1])
 BURST_PAYLOAD = b''
@@ -226,6 +236,20 @@ class _Server(paramiko.ServerInterface):
 
     def check_channel_shell_request(self, channel) -> bool:
         print('%s >>> 客户端请求 shell（会话已建立）' % self.tag, flush=True)
+        return True
+
+    def check_channel_window_change_request(
+        self, channel, width, height, pixelwidth, pixelheight
+    ) -> bool:
+        """PTY 尺寸变化 = 远端会收到 SIGWINCH。
+
+        这是"一次用户动作最多 1 个 window-change"的**客观标尺**：客户端每多发一次，
+        shell 就多画一遍提示符（用户看到的"提示符出现两次"）。
+        """
+        global _WC
+        _WC += 1
+        print('%s >>> WINDOW-CHANGE #%d width=%s height=%s'
+              % (self.tag, _WC, width, height), flush=True)
         return True
 
     def check_channel_exec_request(self, channel, command) -> bool:

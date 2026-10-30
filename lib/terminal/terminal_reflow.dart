@@ -345,9 +345,12 @@ class ReflowingTerminal extends Terminal {
         );
       }
     } else if (sizeChanged) {
+      // 高度变化（键盘显隐）：xterm 自己截断/补行。这里把字符数也打出来，
+      // 用来验证"缩高不会把底部的有内容行 pop 掉"。
       ReflowDiag.log(
         'resize-no-reflow cols=$oldWidth->$newWidth rows=$oldHeight->$newHeight '
-        'alt=$isUsingAltBuffer usable=$usable',
+        'alt=$isUsingAltBuffer usable=$usable '
+        'chars=${ReflowDiag.enabled ? ReflowDiag.nowrapChars(mainBuffer.getText()) : 0}',
       );
     }
   }
