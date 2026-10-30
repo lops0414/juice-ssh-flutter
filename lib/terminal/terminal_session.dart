@@ -14,8 +14,10 @@ import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
+import 'reflow_diag.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
+import 'terminal_reflow.dart';
 import 'terminal_themes.dart';
 
 /// @brief 会话所处的阶段。
@@ -203,13 +205,14 @@ class TerminalSessionController extends ChangeNotifier {
   static const double fontSizeScale = 1.0;
 
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
-  late final Terminal terminal = Terminal(
+  ///
+  /// 用 [ReflowingTerminal] 而不是裸 `Terminal`：它的 `resize` 覆写实现了
+  /// "快照 → 改尺寸 → 按新列宽逐字符重放"，也就是原版 `UnicodeTranscript`
+  /// 在列数变化时走的那条慢速重建路径（详见 `terminal_reflow.dart`）。
+  late final ReflowingTerminal terminal = ReflowingTerminal(
     maxLines: scrollbackLines,
-    // **不重排**：原版终端是 Android Terminal Emulator 的 emulatorview，
-    // `TerminalEmulator.setScreenSize()` 只把每行按新宽度裁/补，**从不重新折行**。
-    // xterm 默认会 reflow（合并被换行的行、再按新宽度重折），旋转时本地网格与
-    // 远端 shell 的重绘对不齐，历史行就被覆盖 —— 用户实测"转回竖屏 pwd 没了"。
-    // 关掉 reflow 后行为与原版一致：内容永不因旋转而丢失。
+    // **不用 xterm 自带的 reflow**：它在环形缓冲上有行序错位与 null 洞的
+    // 历史缺陷（AGENTS.md 第 4 条）。上面那个子类走自研的"快照 → 重建 → 重放"。
     reflowEnabled: false,
     platform: TerminalTargetPlatform.android,
     onOutput: _handleTerminalOutput,
@@ -236,6 +239,27 @@ class TerminalSessionController extends ChangeNotifier {
   String? _terminalTitle;
   /// @brief 当前终端列数，随 [Terminal] 的 resize 回调更新。
   int _columns = 80;
+
+  /// @brief 已经发给远端的 `window-change` 次数（打点/验收用）。
+  int _windowChanges = 0;
+
+  /// @brief 本地接收到的 resize 请求次数（含退化尺寸与会话未就绪的那些）。
+  int _resizeApplied = 0;
+
+  /// @brief 本次会话累计的 `window-change` 次数。
+  ///
+  /// 验收口径：一次用户动作（转屏 / 键盘显隐）= **最多 1 个**。
+  /// 重复提示符就是多次 `SIGWINCH` 的指纹，所以这个数是主证据之一。
+  int get windowChanges => _windowChanges;
+
+  /// @brief 本地 resize 请求次数（`grid` 结算次数）。
+  int get resizeApplied => _resizeApplied;
+
+  /// @brief 当前发给远端 PTY 的列数（与网格对账用）。
+  int get columns => _columns;
+
+  /// @brief 当前发给远端 PTY 的行数。
+  int get rows => _rows;
 
   /// @brief 初始行数。
   ///
@@ -419,6 +443,17 @@ class TerminalSessionController extends ChangeNotifier {
       _session = session;
       _state = TerminalSessionState.connected;
 
+      // 验收 1 的度量口径：**点连接 → 出现提示符**的毫秒数。
+      // 'shell opened' 打的是"通道 + shell 都建好"的时刻，紧随其后的就是远端
+      // 第一屏输出（提示符）。`windowChanges` 在这里必须是 0 —— 启动阶段任何
+      // `SIGWINCH` 都会让 shell 重画提示符，用户看到的就是"提示符出现两次"。
+      ReflowDiag.log(
+        'shell opened +${ReflowDiag.elapsedMs}ms '
+        'cols=${terminal.viewWidth} rows=${terminal.viewHeight} '
+        'pty=${_columns}x$_rows windowChanges=$_windowChanges '
+        'applied=$_resizeApplied',
+      );
+
       // 端口转发：真正的监听与拨通道都在 worker isolate 里完成，
       // 这里只把控制端登记到注册表，供转发列表页的开关使用。
       if (portForwards.isNotEmpty) {
@@ -596,15 +631,63 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
+  ///
+  /// 这里是"一次用户动作最多 1 个 window-change"的**唯一出口**：
+  /// xterm 只在 `cols/rows` 真的变化时才回调（`render.dart` 的
+  /// `_updateViewportSize` 做等值判断），但焦点/输入框变化会让它重新布局，
+  /// 因此这里还要再挡一层"同尺寸重复"。
+  ///
+  /// 退化尺寸（`<20` 列 / `<5` 行）只更新本地记录、**不发** window-change：
+  /// 那种尺寸下远端 shell 会画出无法阅读的乱行，宁可让 PTY 停留在上一个
+  /// 可用尺寸。
   void _handleTerminalResize(
     int width,
     int height,
     int pixelWidth,
     int pixelHeight,
   ) {
+    final previousCols = _columns;
+    final previousRows = _rows;
     _columns = width;
     _rows = height;
-    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    _resizeApplied++;
+
+    final usable = width >= ReflowingTerminal.minColumns &&
+        height >= ReflowingTerminal.minRows;
+    if (!usable) {
+      ReflowDiag.log(
+        'resize-degenerate cols=$width rows=$height ignored (pty stays '
+        '${previousCols}x$previousRows)',
+      );
+      return;
+    }
+
+    final session = _session;
+    if (session == null) {
+      // 会话还没建好：尺寸只作为建连参数，不产生 window-change。
+      ReflowDiag.log(
+        'resize-preconnect cols=${previousCols}x$previousRows -> '
+        '${width}x$height windowChanges=$_windowChanges',
+      );
+      return;
+    }
+
+    // **同尺寸绝不再发**：sshd 收到"尺寸没变"的 window-change 一样会给 shell
+    // 发 SIGWINCH，于是 zsh 把提示符再画一遍 —— 这是"提示符出现两次"的另一种
+    // 来源（实测：弹键盘时 xterm 会因为焦点/输入框变化重新布局，算出来的
+    // cols/rows 与当前完全相同，此前照样发了 window-change）。
+    if (width == previousCols && height == previousRows) {
+      ReflowDiag.log('resize-duplicate cols=$width rows=$height ignored');
+      return;
+    }
+
+    _windowChanges++;
+    ReflowDiag.log(
+      'window-change #$_windowChanges grid=${width}x$height '
+      'pty=${previousCols}x$previousRows -> ${width}x$height',
+    );
+    session.resize(width, height,
+        pixelWidth: pixelWidth, pixelHeight: pixelHeight);
   }
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。
