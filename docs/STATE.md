@@ -136,3 +136,41 @@
 - 失败必须如实记录：第几次、方向、当时的 `chars/nowrapHash/WC/grid/pty`、截图。
 - 典型病因（按优先级排查）：多次 reflow 后 `isWrapped` 边界错乱、每次 reflow 累积偏移、
   光标绝对偏移累计、`buffer.lines.length` 越转越长、远端收到多次 resize 而重复打印提示符。
+
+---
+
+## 12. 交付结果（2026-10-30 23:30，构建 3163）
+
+**代码**：`fix/terminal-v2` @ `e1fddac`（`55655c0`、`91e46d4`、`6f5bcda`、`ed5bde0`、`e48712d` 为其前置），工作区干净，未 push。
+**APK**：`D:\dev\wt-rotate\build\app\outputs\flutter-apk\app-release.apk`，`versionCode=3163`，模拟器已装该版本。
+
+### 本轮真正修掉的三个 bug（都是实测抓到的，不是猜的）
+
+1. **键盘收放会真丢内容**：`ReflowingTerminal.resize` 原来只在**宽度**变化时 capture/rebuild，纯高度变化交给 xterm
+   `Buffer.resize`，它缩小是**直接删顶部行**且该 buffer 无 scrollback 余量 → 实测 `chars` 491→343→69 且转不回来。
+   改为"高度变小也走重排"，超出行留在 `lines` 里。
+2. **`grid==pty` 是自证**：`_columns/_rows` 刚赋值就拿来比，恒 true。拆成 `_grid*`（网格，含退化值）/
+   `_pty*`（最后一次真发给 PTY 的），去重只跟后者比，`same=` 在 `resize()` 之后真比较。
+3. **键位条与键盘不同帧**：键位条 70dp 先占位 → 先来一个"只减键位条"的 resize（48→41），再来第二个（→14）。
+   判据加 `imeTarget > 1` 后，启动/弹出/收起各 **1** 次。
+
+### 验收数据（模拟器 density 720，同一次运行）
+
+| 项 | 结果 |
+|---|---|
+| 启动 | `shell opened +817ms`，`windowChanges=0`，夹具侧 WC=0，`grid==pty` |
+| 弹出/收起键盘 | 各 1 次 WC，`kbdshow n=1`，行数 48→21→48，键位条贴键盘上沿无空条 |
+| 转屏 reflow | `cols=51 ↔ 107`，`chars=491`、`nowrapHash=1165744385` 全程不变 |
+| **压力测试** | 20 次往返 0 失败；追加 30 次 0 失败；键盘弹着 5 次 0 失败；`bufferLines` 不增长 |
+| 退出 | `dismiss pop → home_frame +7ms`，清理 +28ms（在 home 之后） |
+| 静态检查 | `flutter analyze` → `No issues found!` |
+
+### 已定论
+
+`50 vs 51` 的矛盾**不存在**：两行 ASCII 都是 **51 字符**（此前文档少数了 `6.1.0-1027` 一个字符），
+`cols=51`、`cellWidth=21.06px`、一个汉字占 2 格。见 [terminal-wrap-baseline.md](terminal-wrap-baseline.md) 第 4 节（已修正）。
+
+### 未验证（不许当已修）
+
+真机（density/输入法/省电策略不同）；alt buffer 不重排（夹具无 vim/top）；"横屏长行贴右边缘"本语料物理上做不到
+（最长 51 格 < 107 列，能证明的是"折行消失 + hash 不变"）；首次安装的无缓存补偿路径；启动 A/B（vs 3148/3154）。

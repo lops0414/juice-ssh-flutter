@@ -70,4 +70,4 @@
   它会出现在源码目录；每次构建后删掉或加进 `.gitignore`。残留会顶掉 Gradle 生成的注册类 → 同样白屏崩溃。
 - 独立 worktree 缺 `android/key.properties` 与 `android/app/juice-release.jks` 时会变成 debug 签名，
   覆盖安装会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；从主仓只读拷贝、不要提交。
-- 终端页有 FLAG_SECURE 类保护：**`adb screencap` 抓终端页永远是黑的**，验证只能靠日志。主界面/设置页截图正常。
+- 截图能力分设备：**真机（OnePlus 12）`adb screencap` 抓终端页是全黑**（原版同样黑），只能用另一台手机拍屏或靠日志；**模拟器可以正常截到终端内容**（2026-10-30 实测：键盘弹出状态下模拟器截图也正常）。视觉验证优先用模拟器。
