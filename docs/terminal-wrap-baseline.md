@@ -11,6 +11,11 @@
 | [portrait-phone-1080.jpg](assets/wrap-baseline/portrait-phone-1080.jpg) | 安卓复刻版竖屏（1080×2376，约 50~51 列） | **折行点基准**：窄屏怎么折 |
 | [desktop-wide-ssh.png](assets/wrap-baseline/desktop-wide-ssh.png) | Windows PowerShell `ssh pi@opi.local` 宽屏 | **原文基准**：宽屏不折行时的逐行原文 |
 
+> ⚠️ **来源诚实说明**：竖屏那张是**我们自己的复刻版（`df7281e`，build 3148）**打的，**不是原版 JuiceSSH**。
+> 所以它的折行点只能当"当前行为基线 / 待解释的现象"，**不能**当成"原版正确行为"的证明。
+> 原文（字符序列）由桌面宽屏那张确定，是可信的；折行点是否正确必须靠第 4 节的实测量判定。
+> 若以后拿到原版 JuiceSSH 对同一台主机的截图，应替换此图并重跑基准。
+
 ## 2. 原文（逐字节，fixture 必须原样输出）
 
 ```
