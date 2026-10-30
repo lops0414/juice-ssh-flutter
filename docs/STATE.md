@@ -92,3 +92,33 @@
 - **已验证（模拟器，build 3129/3130，但代码已废弃）**：一次动作 1 个 WC、启动 0 WC、转屏往返 1 WC、
   `chars` + `nowrapHash`（去换行哈希）相等、键位条 0.1dp 相等。**这些数据只作参考，代码已回退，v4 要做出来才算数。**
 - **未验证**：真机全部结论、键盘弹着转屏、平台层 `TextInput.show` 真实次数、v4 本身。
+
+---
+
+## 10. 夜间进展（2026-10-30 22:00 ~ 现在，用户睡眠期间）
+
+**代码工作树 `D:\dev\wt-rotate`（`fix/terminal-v2`）**
+
+已提交（均未 push）：
+- `e48712d` 终端转屏 reflow 接回项目已有实现 `ReflowingTerminal`
+- `ed5bde0` 键盘几何按终值预测 + window-change 收敛到 1 次
+- `6f5bcda` 消除退化尺寸穿透 —— 横屏+键盘时键位条主动让位
+- `91e46d4` 键盘被系统返回键收起时几何不再预留高度
+
+进行中（未提交，3 个文件）：`ime_geometry.dart`、`terminal_session.dart`、`tools/_sshd.py`
+—— 正在按代码审查意见改：`_grid*` 与 `_pty*` 双状态（去重比 PTY 实际值）、
+`grid==pty` 改真比较、退化分支不增 `_resizeApplied`、建 shell 时同步 `_pty*`。
+
+**模拟器 `emulator-5554`**：已装 `versionCode=3156`；`build/app/outputs/flutter-apk/app-release.apk` 时间 22:53。
+
+**真机 `d36b8b5d`**：用户已断开，**夜间未对它执行任何 adb 操作**；仍为 `df7281e`(3148)。
+
+**夜间评审发现并已打回的三个问题**（都在 `terminal_session.dart`）：
+1. 去重与"最后观测值"比 → 退化尺寸后会多发一次 window-change；
+2. `grid==pty=` 用刚赋值的字段自比 → 恒真，证据无效；
+3. 建 shell 用 `_grid*` 但 `_pty*` 未同步 → 启动日志会打 `pty=80x25 same=false` 的假象。
+
+**尚未达标**：三处折行点比对（`50 vs 51` 的列数/CJK 宽度矛盾）仍需实测量；
+`cols<20||rows<5` 穿透已修但未拿到"转屏全程只有 1 个正确 WC"的单次连续证据。
+
+**用户醒来后的动作**：见 [phone-verification-checklist.md](phone-verification-checklist.md)。
