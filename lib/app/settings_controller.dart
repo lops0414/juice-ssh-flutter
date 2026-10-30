@@ -109,6 +109,16 @@ class SettingsController extends ChangeNotifier {
   /// @brief `tutorial:terminal` —— 是否已看过终端引导
   static const keyTutorialTerminal = 'tutorial:terminal';
 
+  /// @brief `terminal:ime_height` —— 竖屏下测到的输入法高度（逻辑像素）。
+  ///
+  /// 终端 v2 的几何只认**键盘终值**，而 Android 只把逐帧插值的 insets 交给
+  /// Flutter。这里把上一次稳定后的真实高度存下来，下次键盘一冒头就能直接用
+  /// 终值算几何（详见 `lib/terminal/terminal_ime_insets.dart`）。
+  static const keyTerminalImeHeight = 'terminal:ime_height';
+
+  /// @brief `terminal:ime_height_land` —— 横屏的输入法高度（与竖屏不同）。
+  static const keyTerminalImeHeightLandscape = 'terminal:ime_height_land';
+
   // -------------------------------------------------------------- 读取器 --
 
   /// @brief 读原始字符串值；缺失时返回 null。
@@ -145,6 +155,13 @@ class SettingsController extends ChangeNotifier {
     final value = _cache[key];
     if (value == null) return fallback;
     return int.tryParse(value) ?? fallback;
+  }
+
+  /// @brief 读整数值；缺失或非法时返回 null（用于"没测过"与"测到 0"要区分）。
+  int? intOrNull(String key) {
+    final value = _cache[key];
+    if (value == null) return null;
+    return int.tryParse(value);
   }
 
   /// @brief 写整数值。
@@ -253,6 +270,21 @@ class SettingsController extends ChangeNotifier {
   /// @brief 写键盘位置。
   Future<void> setTerminalKeyboardPosition(int value) =>
       setInt(keyTerminalKeyboardPosition, value);
+
+  /// @brief 已测到的竖屏输入法高度；从未测到时为 null。
+  int? get terminalImeHeightPortrait => intOrNull(keyTerminalImeHeight);
+
+  /// @brief 已测到的横屏输入法高度；从未测到时为 null。
+  int? get terminalImeHeightLandscape =>
+      intOrNull(keyTerminalImeHeightLandscape);
+
+  /// @brief 写竖屏输入法高度。
+  Future<void> setTerminalImeHeightPortrait(int value) =>
+      setInt(keyTerminalImeHeight, value);
+
+  /// @brief 写横屏输入法高度。
+  Future<void> setTerminalImeHeightLandscape(int value) =>
+      setInt(keyTerminalImeHeightLandscape, value);
 
   /// @brief `terminal:autocomplete` —— **原版从不读取这个键**。
   ///

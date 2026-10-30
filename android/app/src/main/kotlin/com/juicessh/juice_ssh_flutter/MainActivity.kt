@@ -33,6 +33,44 @@ class MainActivity : FlutterActivity() {
     private var keyChannel: MethodChannel? = null
     private var volumeKeysActive = false
 
+    /**
+     * 屏幕配置（转屏）通道 —— 终端几何的"调整完成"信号。
+     *
+     * 为什么需要原生信号：转屏时 Flutter 侧的 `physicalSize` 会**逐帧**连续变化
+     * （实测一次转屏吐出十几个中间尺寸，`MediaQuery` 跟着变），而终端网格只要
+     * 跟着它变一次，远端就会多收一个 `window-change`、多画一遍提示符。
+     * `onConfigurationChanged` 只在这一步配置真正切换时回调一次，正好是
+     * "尺寸调整完成"，用它当触发点才能做到"一次转屏 = 1 次 resize"。
+     */
+    private var configChannel: MethodChannel? = null
+
+    /** 最近一次配置的窗口尺寸（dp，**含状态栏**），供 Dart 侧启动/转屏时取终值。 */
+    private fun configPayload(config: android.content.res.Configuration): Map<String, Any> {
+        // 用 `displayMetrics` 而不是 `screenWidthDp/screenHeightDp`：后者是"扣掉系统
+        // 装饰之后的内容区"（真机实测竖屏 360×752，而真实窗口是 360×792），
+        // 而 Dart 侧的几何函数自己会让出状态栏高度，两边口径必须一致（全屏窗口）。
+        val dm = resources.displayMetrics
+        val density = if (dm.density > 0f) dm.density.toDouble() else 1.0
+        return mapOf(
+            "w" to dm.widthPixels / density,
+            "h" to dm.heightPixels / density,
+            "orientation" to config.orientation,
+            "densityDpi" to config.densityDpi,
+            "fontScale" to config.fontScale,
+        )
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        android.util.Log.i(
+            "JuiceSshConfig",
+            "onConfigurationChanged w=" + newConfig.screenWidthDp +
+                " h=" + newConfig.screenHeightDp +
+                " ori=" + newConfig.orientation,
+        )
+        configChannel?.invokeMethod("config", configPayload(newConfig))
+    }
+
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (volumeKeysActive &&
             event.action == android.view.KeyEvent.ACTION_DOWN &&
@@ -81,6 +119,20 @@ class MainActivity : FlutterActivity() {
                 result.success(null)
             } else {
                 result.notImplemented()
+            }
+        }
+
+        // 屏幕配置通道：`current` 取初值，`config` 是转屏完成的推送。
+        configChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "juicessh/window_config",
+        ).also { configChannel ->
+            configChannel.setMethodCallHandler { call, result ->
+                if (call.method == "current") {
+                    result.success(configPayload(resources.configuration))
+                } else {
+                    result.notImplemented()
+                }
             }
         }
 
@@ -250,6 +302,7 @@ class MainActivity : FlutterActivity() {
             // 没注册成功时忽略。
         }
         channel = null
+        configChannel = null
         super.onDestroy()
     }
 

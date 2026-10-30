@@ -15,6 +15,7 @@ import '../ssh/port_forward_service.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
 import 'terminal_fonts.dart';
+import 'terminal_grid_resize.dart';
 import 'terminal_output_pump.dart';
 import 'terminal_themes.dart';
 
@@ -396,6 +397,14 @@ class TerminalSessionController extends ChangeNotifier {
         notifyListeners();
       }
 
+      // 启动阶段的"零延迟 + 零窗口变更"证据（AGENTS.md 第 1 条、第 2 条）：
+      // `cols/rows` 是**首帧布局已经算好的终值**（含预测的键盘高度），
+      // `predicted` 是页面预测的那一份，`waitMs=0` 表示建连前没有等任何布局/防抖。
+      final shellWatch = Stopwatch()..start();
+      reflowLog('shell open cols=$_columns rows=$_rows '
+          'predicted=${predictedGrid.isEmpty ? '${_columns}x$_rows' : predictedGrid} '
+          'waitMs=0');
+
       final IsolateSshSession session;
       session = await IsolateSshSession.open(
         connection: connection,
@@ -415,6 +424,8 @@ class TerminalSessionController extends ChangeNotifier {
         mdnsAddress: MdnsResolver.lookupCached(connection.address),
       );
       DiagProbe.mark('ssh connect returned');
+      reflowLog('shell opened +${shellWatch.elapsedMilliseconds}ms '
+          'cols=$_columns rows=$_rows windowChanges=$_windowChanges');
 
       _session = session;
       _state = TerminalSessionState.connected;
@@ -596,6 +607,11 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
+  ///
+  /// **v2 的唯一 window-change 出口**：网格只在终值发生变化时才会走到这里
+  /// （见 `TerminalGridResize.apply`），所以一次用户动作最多一个
+  /// `window-change`。shell 还没建时（启动阶段）不发：初始尺寸由
+  /// `IsolateSshSession.open(columns:, rows:)` 直接带过去，于是启动 0 次。
   void _handleTerminalResize(
     int width,
     int height,
@@ -604,8 +620,30 @@ class TerminalSessionController extends ChangeNotifier {
   ) {
     _columns = width;
     _rows = height;
-    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    final session = _session;
+    if (session == null) return;
+    session.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    _windowChanges++;
+    ptyColumns = width;
+    ptyRows = height;
+    // 严格恒等：这里发出去的 `cols/rows` 就是终端网格本身（`Terminal.resize`
+    // 紧接着会把 viewWidth/viewHeight 设成同一对值）。
+    reflowLog('window-change #$_windowChanges '
+        'grid=${width}x$height pty=${width}x$height');
   }
+
+  /// @brief 已经发给远端 PTY 的 `window-change` 次数（诊断/验收用）。
+  int get windowChanges => _windowChanges;
+  int _windowChanges = 0;
+
+  /// @brief 最近一次发给 PTY 的列数/行数（诊断用，与网格对账）。
+  int ptyColumns = 0;
+
+  /// @brief 最近一次发给 PTY 的行数。
+  int ptyRows = 0;
+
+  /// @brief 页面预测的初始网格（形如 `51x24`），只用于诊断日志。
+  String predictedGrid = '';
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。
   void _handleBell() {

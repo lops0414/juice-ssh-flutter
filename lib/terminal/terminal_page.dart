@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -25,11 +27,15 @@ import 'bell_notifications.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
+import 'terminal_grid_resize.dart';
+import 'terminal_geometry.dart';
+import 'terminal_ime_insets.dart';
 import 'terminal_pickers.dart';
 import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
 import 'terminal_session.dart';
+import 'window_config.dart';
 
 /// @brief SSH 终端会话页面。
 ///
@@ -189,14 +195,43 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `TerminalController.setSelection()`。
   CellOffset? _copyAnchor;
 
-  /// @brief 终端控件最近一次布局的逻辑尺寸，用于像素 → 单元格换算。
-  Size? _terminalLayoutSize;
-
-  /// @brief 实际交给 xterm 的内边距（右侧/底部会吃掉不足一行/一列余量）。
-  EdgeInsets _terminalViewPadding = EdgeInsets.zero;
-
   /// @brief 单元格像素尺寸（与 xterm 内部算法一致），供点击换算使用。
   Size _cellSizePx = Size.zero;
+
+  // ------------------------------------------------------------ 几何 v2 --
+
+  /// @brief 键盘**终值**高度的唯一来源（几何只认它，不认逐帧插值的 insets）。
+  late final TerminalImeInsets _ime;
+
+  /// @brief 转屏"调整完成"信号（原生 `onConfigurationChanged`）。
+  final WindowConfigWatcher _windowConfig = WindowConfigWatcher();
+
+  /// @brief 当前几何 —— 全页唯一的尺寸来源（[computeTerminalGeometry] 的结果）。
+  TerminalGeometry? _geometry;
+
+  /// @brief 缓存的 `FlutterView`，用来随时读**最新**的 `MediaQueryData`。
+  ///
+  /// 不用 `MediaQuery.of(context)` 读值：它在"帧已构建、新 insets 才到"的窗口里
+  /// 是上一帧的旧值；`MediaQueryData.fromView(view)` 永远是最新的一手数据。
+  ui.FlutterView? _view;
+
+  /// @brief 几何应用次数（每次 = 网格变了一次）。
+  int _layoutApplied = 0;
+
+  /// @brief 上一次打日志的几何摘要，避免同一帧重复刷屏。
+  String _lastLayoutLog = '';
+
+  /// @brief 上一次打日志的输入观测（尺寸/状态栏/键盘原值）。
+  String _lastObservedLog = '';
+
+  /// @brief `TextInput.show()` 调用次数（验收项：一次用户动作只允许 1 次）。
+  int _kbdShowCount = 0;
+
+  /// @brief 预测键盘的兜底：键盘一直不弹就撤掉占位（不影响建连速度）。
+  Timer? _predictTimer;
+
+  /// @brief 第一次同步几何时要先做键盘预测（新建会话才预测）。
+  bool _predictImeOnFirstSync = false;
 
 
 
@@ -264,12 +299,34 @@ class _TerminalPageState extends State<TerminalPage> {
     // 所以放在这里而不是下面的 `acquired.created` 分支里。
     HardwareKeys.handleVolumeKey(_controller.adjustFontSize);
     HardwareKeys.setVolumeKeysActive(true);
-    // 终端几何采样：首帧时终端往往还是 xterm 的默认 80×24（此时服务端横幅
-    // 可能已经写进来了 —— logcat 里 `JuiceSshBell` 就早于首帧两毫秒），
-    // 所以只在首帧采样会看不到 resize 之后的真实行列数。这里再补一次延迟采样。
-    Timer(const Duration(seconds: 3), () {
+    // 键盘终值模型：缓存存在 `config` 表（按横竖屏分开）。它决定几何里键盘
+    // 让出多少高度 —— 详见 `terminal_ime_insets.dart` 的注释。
+    _ime = TerminalImeInsets(
+      readCached: ({required bool landscape}) => landscape
+          ? SettingsController.instance.terminalImeHeightLandscape
+          : SettingsController.instance.terminalImeHeightPortrait,
+      saveCached: ({required bool landscape, required int height}) {
+        unawaited(landscape
+            ? SettingsController.instance.setTerminalImeHeightLandscape(height)
+            : SettingsController.instance.setTerminalImeHeightPortrait(height));
+      },
+    );
+    // 冷启动学到终值（全新安装的第一次弹键盘）后重排一次。
+    _ime.onColdResolved = () {
       if (!mounted) return;
-    });
+      setState(() {});
+      _syncGeometry('ime-cold');
+    };
+    // 字号/边距/键位条位置变了都要重算几何（它们都进了 f(屏幕, 状态栏, 键位条, 键盘)）。
+    SettingsController.instance.addListener(_onSettingsChanged);
+    // 转屏"调整完成"信号：原生 onConfigurationChanged 一次转屏只回调一次，
+    // 用它当几何重算的触发点，转屏动画的十几个中间尺寸一个都不参与。
+    _windowConfig.onChanged = (_) {
+      if (!mounted) return;
+      _syncGeometry('config');
+    };
+    unawaited(_windowConfig.start());
+    _predictImeOnFirstSync = acquired.created;
     if (acquired.created) {
       // 建连过程可能弹对话框，等首帧渲染完再开始，避免在 initState 期间弹窗。
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -281,6 +338,167 @@ class _TerminalPageState extends State<TerminalPage> {
       });
     }
     DiagProbe.mark('page initState end');
+  }
+
+  /// @brief 依赖（`MediaQuery`/`View`）变了：转屏、键盘动画、字号变化都会走到这里。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _view = View.of(context);
+    // 传 `MediaQuery.of` 而不是让 `_syncGeometry` 自己去读：这一来建立了
+    // 对 MediaQuery 的依赖（否则键盘动画/转屏时根本不会叫到本方法），
+    // 二来此处拿到的正是**新**数据（框架先用新数据重建祖先才会通知依赖者）。
+    _syncGeometry('deps', media: MediaQuery.of(context));
+  }
+
+  /// @brief 设置变了（字号、边距、键位条位置）：它们都进了几何函数，必须重算。
+  void _onSettingsChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _syncGeometry('settings');
+  }
+
+  /// @brief 重算几何并按需应用（幂等）。
+  ///
+  /// 输入只有四个：窗口尺寸（**终值**）、状态栏高度、键位条高度、键盘终值高度。
+  /// 四者不变 → 网格一定不变 → 不会有多余的 `resize` / `window-change`。
+  /// 键盘动画期间 `viewInsets` 每帧都在变，但这里只用 [_ime] 的终值，
+  /// 所以整个动画期间几何恒定（AGENTS.md 第 2 条）。
+  void _syncGeometry(String trigger, {MediaQueryData? media}) {
+    if (!mounted) return;
+    // 回调路径（配置通道 / 定时器 / 设置）没有新的 MediaQuery 可传，就地读一手数据：
+    // `MediaQuery.of(context)` 在这些时机是上一帧的旧值，而几何必须用最新值。
+    final view = _view;
+    final data = media ?? (view == null ? null : MediaQueryData.fromView(view));
+    if (data == null) return;
+
+    final cell = terminalCellSize(_controller.textStyle, data.textScaler);
+    if (cell.width <= 0 || cell.height <= 0) return;
+    _cellSizePx = cell;
+
+    final landscape = data.size.width > data.size.height;
+    if (_predictImeOnFirstSync) {
+      _predictImeOnFirstSync = false;
+      // 进终端默认会弹键盘 → 用上次的稳定高度占位。这样建 shell 用的行列数
+      // 与首帧真实布局本来就一致：启动阶段 0 个 window-change。
+      _ime.predict(landscape: landscape);
+    }
+    final ime = _ime.observe(landscape: landscape, raw: data.viewInsets.bottom);
+
+    final position = SettingsController.instance.terminalKeyboardPosition;
+    // 键位条高度**不跟着连接状态变**：连接中它虽然不显示，但位置照样占着 ——
+    // 否则"连上那一刻"就会因为多出 70dp 而改一次网格（一次多余的 window-change）。
+    // 连接中的整块画面由 `build` 里那层不透明的 `_ConnectingView` 盖住。
+    final keyBarVisible = position != 2 && _popupKeyboardVisible;
+    final screen = _canonicalScreen(data);
+
+    final geometry = computeTerminalGeometry(
+      screen: screen,
+      topInset: data.viewPadding.top,
+      imeHeight: ime,
+      keyBarHeight: keyBarVisible ? HackerKeyboard.height : 0,
+      keyBarAbove: position == 0,
+      cell: cell,
+      margin: _terminalMargin,
+    );
+
+    // 退化尺寸（转屏动画的中间态）不参与任何计算：网格保持上一个完好值。
+    if (geometry.columns < kMinTerminalColumns ||
+        geometry.rows < kMinTerminalRows) {
+      reflowLog('skip grid=${geometry.columns}x${geometry.rows} $trigger');
+      return;
+    }
+
+    _geometry = geometry;
+    _applyGrid(geometry, trigger);
+    _diagGeometry(trigger, geometry, data);
+  }
+
+  /// @brief 几何用的窗口尺寸（**终值**）。
+  ///
+  /// 转屏时 `MediaQuery.size` 会逐帧连续变化（实测一次转屏十几个中间尺寸），
+  /// 而原生 `onConfigurationChanged` 只在配置真正切换时给一次新方向的全屏尺寸。
+  /// 所以：
+  /// * 两边方向一致且数值已追上（差 ≤ 2dp）→ 用精确的 `MediaQuery.size`；
+  /// * 否则（转屏动画中间帧）→ 用配置给出的终值。
+  Size _canonicalScreen(MediaQueryData media) {
+    final config = _windowConfig.size;
+    if (config == null) return media.size;
+    final configLandscape = config.width > config.height;
+    final mediaLandscape = media.size.width > media.size.height;
+    final caughtUp = (media.size.width - config.width).abs() <= 2 &&
+        (media.size.height - config.height).abs() <= 2;
+    if (configLandscape == mediaLandscape && caughtUp) return media.size;
+    return config;
+  }
+
+  /// @brief 网格变了就改一次（改网格 + 重建缓冲 + 发 PTY 尺寸，三者原子）。
+  void _applyGrid(TerminalGeometry geometry, String trigger) {
+    final terminal = _controller.terminal;
+    if (terminal.viewWidth == geometry.columns &&
+        terminal.viewHeight == geometry.rows) {
+      return;
+    }
+    _layoutApplied++;
+    TerminalGridResize.apply(
+      terminal,
+      geometry.columns,
+      geometry.rows,
+      pixelWidth: (geometry.columns * _cellSizePx.width).round(),
+      pixelHeight: (geometry.rows * _cellSizePx.height).round(),
+    );
+    // 记录"终值网格"，供 `REFLOW shell open predicted=` 对账。
+    _controller.predictedGrid = '${geometry.columns}x${geometry.rows}';
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _clampTerminalScroll();
+    });
+    _requestRebuild();
+  }
+
+  /// @brief 请求重建（在构建期调用时是空操作：这一帧本来就会 build）。
+  void _requestRebuild() {
+    if (!mounted) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks) return;
+    setState(() {});
+  }
+
+  /// @brief 几何诊断（`REFLOW layout ...`）：网格 / PTY / 键盘 / 应用次数。
+  void _diagGeometry(
+    String trigger,
+    TerminalGeometry geometry,
+    MediaQueryData media,
+  ) {
+    if (!kReflowDiag) return;
+    // 每次观测到的输入（尺寸/状态栏/键盘原值）变化各打一行：转屏动画里那串
+    // 中间尺寸会原样留在日志里，用来证明它们**没有**触发 resize。
+    final config = _windowConfig.size;
+    final observed = 'size=${media.size.width.toStringAsFixed(1)}x'
+        '${media.size.height.toStringAsFixed(1)} '
+        'pad=${media.viewPadding.top.toStringAsFixed(1)} '
+        'imeRaw=${media.viewInsets.bottom.toStringAsFixed(1)} '
+        'config=${config == null ? 'none' : '${config.width.toStringAsFixed(0)}x${config.height.toStringAsFixed(0)}'} '
+        '${_ime.debugState} src=$trigger';
+    if (observed != _lastObservedLog) {
+      _lastObservedLog = observed;
+      reflowLog('obs $observed');
+    }
+
+    final terminal = _controller.terminal;
+    final line = 'layout grid=${terminal.viewWidth}x${terminal.viewHeight} '
+        'pty=${_controller.ptyColumns}x${_controller.ptyRows} '
+        'geom=${geometry.columns}x${geometry.rows} '
+        'ime=${geometry.imeHeight.toStringAsFixed(1)} '
+        'kbd=${geometry.keyBarHeight.toStringAsFixed(0)} '
+        'applied=$_layoutApplied '
+        'gridResize=${TerminalGridResize.appliedCount} '
+        'wc=${_controller.windowChanges}';
+    if (line != _lastLayoutLog) {
+      _lastLayoutLog = line;
+      reflowLog(line);
+      reflowLog(geometry.describeKeyBar());
+    }
   }
 
   /// @brief 点教程底部按钮 "OK - I've got it!"。
@@ -339,6 +557,9 @@ class _TerminalPageState extends State<TerminalPage> {
       });
     }
     if (mounted) setState(() {});
+    // 状态变化会改变 `_connectingNow`（连接中不显示键位条）等几何输入，
+    // 所以这里必须重算一次（幂等：网格没变就什么都不做）。
+    _syncGeometry('session');
   }
 
   /// @brief 页面销毁：解除交互回调与按键拦截，只脱离而不销毁会话。
@@ -365,6 +586,14 @@ class _TerminalPageState extends State<TerminalPage> {
     _controller.onBell = null;
     HardwareKeys.handleVolumeKey(null);
     HardwareKeys.setVolumeKeysActive(false);
+    SettingsController.instance.removeListener(_onSettingsChanged);
+    _windowConfig.onChanged = null;
+    _windowConfig.stop();
+    _predictTimer?.cancel();
+    _predictTimer = null;
+    // 键盘还开着就离开时也要把这次量到的高度存下来，下次一冒头就能直接用终值。
+    _ime.persistObserved();
+    _ime.dispose();
     _terminalController.dispose();
     _terminalFocus.dispose();
     _terminalScroll.dispose();
@@ -435,8 +664,9 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 行高 = 可视高度 / `viewHeight`；贴底显示时可视区第一行是
   /// `lines.length - viewHeight`。
   CellOffset? _cellAt(Offset local) {
-    final size = _terminalLayoutSize;
-    if (size == null) return null;
+    final geometry = _geometry;
+    if (geometry == null) return null;
+    final size = geometry.terminalArea.size;
     final terminal = _controller.terminal;
     final buffer = terminal.buffer;
     if (terminal.viewWidth <= 0 || terminal.viewHeight <= 0) return null;
@@ -453,11 +683,12 @@ class _TerminalPageState extends State<TerminalPage> {
     if (cellWidth <= 0 || cellHeight <= 0) return null;
     final firstVisible =
         lineCount > terminal.viewHeight ? lineCount - terminal.viewHeight : 0;
-    final column = ((local.dx - _terminalViewPadding.left) / cellWidth)
-        .floor()
-        .clamp(0, terminal.viewWidth - 1);
+    final column =
+        ((local.dx - geometry.viewPadding.left) / cellWidth)
+            .floor()
+            .clamp(0, terminal.viewWidth - 1);
     final row = (firstVisible +
-            ((local.dy - _terminalViewPadding.top) / cellHeight).floor())
+            ((local.dy - geometry.viewPadding.top) / cellHeight).floor())
         .clamp(0, lineCount - 1);
     return CellOffset(column, row);
   }
@@ -487,6 +718,9 @@ class _TerminalPageState extends State<TerminalPage> {
     });
     _copyAnchor = null;
     _terminalController.clearSelection();
+    // 选择态会把边距放宽到 `terminal:margin_selection` —— 边距也是几何输入，
+    // 必须重算（否则网格和可视区会对不上）。
+    _syncGeometry('select');
   }
 
   /// @brief 推进两段式选择：起点 → 终点 → 复制并收起选区。
@@ -496,6 +730,7 @@ class _TerminalPageState extends State<TerminalPage> {
         _selectingStart = false;
         _selectingEnd = true;
       });
+      _syncGeometry('select');
       return;
     }
     if (_selectingEnd) {
@@ -508,6 +743,7 @@ class _TerminalPageState extends State<TerminalPage> {
       });
       _terminalController.clearSelection();
       _copyAnchor = null;
+      _syncGeometry('select');
       _copyToClipboard(text);
     }
   }
@@ -520,6 +756,7 @@ class _TerminalPageState extends State<TerminalPage> {
     });
     _copyAnchor = null;
     _terminalController.clearSelection();
+    _syncGeometry('select');
   }
 
   // ---------------------------------------------------------- 键盘 --
@@ -547,113 +784,16 @@ class _TerminalPageState extends State<TerminalPage> {
     }
   }
 
-  /// @brief 布局结束后量真实几何 + 缓冲内容（`JuiceSshGeom3`）。
-  ///
-  /// 构建期的 `JuiceSshGeom` 读到的行列数是**旧值**（xterm 在布局里才 resize），
-  /// 所以旋转问题必须看这一行。`text` 是整块缓冲的开头（`/` 代表换行）：
-  /// 屏幕空白时用它区分"缓冲被清空了"和"只是没画出来"。
-  void _afterLayout(String tag) {
-    if (!mounted) return;
-    final terminal = _controller.terminal;
-    _diagResize(terminal, tag);
-    final trimmed = _trimTrailingBlankLines(terminal);
-    _clampTerminalScroll(extraShift: trimmed);
-    var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
-    if (head.length > 44) head = head.substring(0, 44);
-  }
-
-  /// @brief 诊断（编译期开关 RESIZE_DIAG=true）：记录尺寸、行数与关键内容行号。
-  ///
-  /// 写设备上的文件：/sdcard/Android/data/<包名>/files/resize_diag.log，
-  /// 默认构建完全不执行（不写文件、不渲染）。
-  void _diagResize(Terminal terminal, String tag) {
-    if (!const bool.fromEnvironment('RESIZE_DIAG')) return;
-    final buffer = terminal.buffer;
-    var pwdIdx = -1;
-    var homeIdx = -1;
-    for (var i = 0; i < buffer.lines.length; i++) {
-      final line = buffer.lines[i].getText();
-      if (pwdIdx < 0 && line.contains('pwd')) pwdIdx = i;
-      if (homeIdx < 0 && line.contains('/home/pi')) homeIdx = i;
-    }
-    unawaited(() async {
-      try {
-        final dir = await getExternalStorageDirectory() ??
-            await getApplicationDocumentsDirectory();
-        await File('${dir.path}/resize_diag.log').writeAsString(
-          '${DateTime.now().toIso8601String()} [$tag] '
-          '${terminal.viewWidth}x${terminal.viewHeight} '
-          'lines=${buffer.lines.length} cursorY=${buffer.cursorY} '
-          'pwdIdx=$pwdIdx homeIdx=$homeIdx\n',
-          mode: FileMode.append,
-          flush: true,
-        );
-      } catch (_) {}
-    }());
-  }
-
-  /// @brief 裁掉缓冲区**末尾的空行**，让长度回到正好一屏；返回裁掉的行数。
-  ///
-  /// xterm 的 `Buffer.resize`（`lib/src/core/buffer/buffer.dart:437-477`）在宽度变化
-  /// 触发 `reflow` 之后只做 `while (reflowResult.length < newHeight) add 空行`，
-  /// **不会**在 reflow 结果比 `newHeight` 长时截断 —— 于是缓冲区比可视区多出若干行。
-  /// 而 xterm 是粘底的（屏幕取最后 `viewHeight` 行、`_maxScrollExtent = 总高 − 视口高`），
-  /// 多出来的行就把**第 0 行顶出屏幕**。设备实测：旋转回竖屏后
-  /// `cols=50 rows=45 lines=46 max=10.5 pixels=10.5`，首行墨迹从 135 掉到 128
-  /// （= 内容上移、被状态栏切掉）；第 260 轮"连上后内容被切掉、点一下键位条才恢复"
-  /// 是同一份原因（当时靠那次额外 resize 偶然把偏移抹平）。
-  ///
-  /// 只裁**末尾且为空**的行：真正的回滚缓冲（有内容的行）一律不动，
-  /// 光标上方的内容也不动。
-  int _trimTrailingBlankLines(Terminal terminal) {
-    final buffer = terminal.buffer;
-    final viewHeight = terminal.viewHeight;
-    if (viewHeight <= 0 || buffer.lines.length <= viewHeight) return 0;
-
-    // 备用屏（htop/vim 这类交互式程序在用的屏）：**必须正好一屏**，否则 xterm 内层
-    // `Scrollable` 的 `maxScrollExtent > 0`，用户就能上下拖。用户实测：
-    // "htop 不能滑动（很好），但一旋转到横屏又能滑了，返回竖屏还能滑"。
-    // 根因在 `Buffer.resize`（buffer.dart:437-477）的**缩容**分支：游标高于新高度时
-    // 它先 `_cursorY--` 而不是 `lines.pop()`，行数缩不到位 —— 而 `_cursorY` 的 clamp
-    // 发生在**之后**，救不回行数。备用屏里的多余行是上一尺寸的残留，直接全裁掉。
-    if (buffer.isAltBuffer) {
-      var popped = 0;
-      while (buffer.lines.length > viewHeight) {
-        buffer.lines.pop();
-        popped++;
-      }
-      return popped;
-    }
-
-    var removable = 0;
-    for (var y = buffer.lines.length - 1; y >= viewHeight; y--) {
-      if (buffer.lines[y].getText().trim().isNotEmpty) break;
-      removable++;
-    }
-    for (var i = 0; i < removable; i++) {
-      buffer.lines.pop();
-    }
-    return removable;
-  }
-
   /// @brief 视口尺寸变化后把滚动位置重新贴底（丢掉 xterm 残留的分数偏移）。
   ///
-  /// 只在用户本来就贴在底部时做：正在翻历史的人不该被拽回来。旋转屏幕、
-  /// 软键盘起落、键位条切换都会走到这里 —— 用户报的"终端屏幕旋转内容显示不正常"
+  /// 只在用户本来就贴在底部时做：正在翻历史的人不该被拽回来。键位条切换、
+  /// 键盘起落、转屏都会走到这里 —— 用户报的"终端屏幕旋转内容显示不正常"
   /// 就是旋转后残留了几个像素的偏移（实测首行墨迹 135 → 128，被状态栏切掉）。
-  void _clampTerminalScroll({int extraShift = 0}) {
+  void _clampTerminalScroll() {
     if (!mounted || !_terminalScroll.hasClients) return;
     if (!_terminalStuckToBottom) return;
     final position = _terminalScroll.position;
-    final terminal = _controller.terminal;
-    var target = position.maxScrollExtent;
-    // 刚裁掉末尾空行时，`maxScrollExtent` 要等下一次布局才会变小，所以先把目标
-    // 偏移按裁掉的行数下移，画面立刻就对。
-    if (extraShift > 0 && terminal.viewHeight > 0) {
-      final cellHeight = position.viewportDimension / terminal.viewHeight;
-      target = (target - extraShift * cellHeight)
-          .clamp(0.0, position.maxScrollExtent);
-    }
+    final target = position.maxScrollExtent;
     // 无条件 `jumpTo`：值相同也会走 `forcePixels` → 位置通知 → xterm 的
     // `_TerminalView` 重绘。备用屏（vi/vim/htop）内容到达时正好撞在"连接/resize
     // 尚未稳定"的窗口里，第 268 轮实测画面会**整片空白**（同内容多写一段就又画出来
@@ -662,38 +802,62 @@ class _TerminalPageState extends State<TerminalPage> {
     _terminalStuckToBottom = true;
   }
 
-  /// @brief 把输入法顶出来。
+  /// @brief 把输入法顶出来（**一次用户动作只 show 一次**，AGENTS.md 第 5 条）。
   ///
-  /// 把输入法顶出来（`_toggleSoftKeyboard` 的显示分支；连上终端时也用它）。
-  ///
-  /// 焦点 attach 存在时序差，所以中间穿插几次延迟与 focus 重试。
-  Future<void> _showSoftKeyboard() async {
+  /// 历史包袱：早先这里在 +600ms 之后又 `requestFocus` + `TextInput.show` 了一次，
+  /// 理由是"弹出输入法与文本输入客户端真正挂上之间有时序差"（用户实测"键盘弹着
+  /// 但打字没反应"）。那套写法让一次动作触发两次 `TextInput.show`，v2 只保留
+  /// **一次**：先 `unfocus`/`requestFocus` 强制重挂输入客户端（这才是当初真正
+  /// 起作用的那一半），再 `TextInput.show` 一次。
+  Future<void> _showSoftKeyboard({String source = 'auto'}) async {
     // 诊断构建（`--dart-define=NO_KEYBOARD_FOCUS=true`）：不抢焦点。
     // 一旦终端页聚焦键盘输入，OPPO 的 `OplusSecurityInputMethod` 会盖上来，
-    // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
-    if (DiagProbe.noKeyboardFocus) return;
+    // 它带 SECURE 标记，`screencap` 于是整屏黑 —— 真机截图验证就没法做。
+    if (DiagProbe.noKeyboardFocus) {
+      reflowLog('kbdshow skipped source=$source reason=no_keyboard_focus');
+      return;
+    }
     _softKeyboardVisible = true;
     _terminalFocus.requestFocus();
-    // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
-    // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
+    // 焦点 attach 存在时序差，先等焦点落地再要求显示：紧接着 requestFocus()
+    // 调 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
     await Future<void>.delayed(const Duration(milliseconds: 80));
+    if (!mounted) return;
     // 用户实测："终端里用 Android 键盘打什么都输入不了"（键盘弹着但文本进不去）。
     // 只 `requestFocus()` 不够：`TerminalView` 在连接期刚重建过，焦点节点可能仍是
-    // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 键盘显示着、打字没反应。
-    // 所以先 `unfocus()` 再 `requestFocus()`，强制走一次 attach，然后才要求显示输入法。
+    // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 所以先 `unfocus()`
+    // 再 `requestFocus()`，强制走一次 attach。
     _terminalFocus.unfocus();
     await Future<void>.delayed(const Duration(milliseconds: 60));
-    _terminalFocus.requestFocus();
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-    // 用户实测：连上后键盘自动弹出，但这时**打字没反应**，点一下屏幕（重新触发焦点）
-    // 就能打字了 —— 说明"弹出输入法"与"文本输入客户端真正挂上"之间存在时序差。
-    // 这里在弹出之后再补一次 focus + show，等价于用户那一下点击，用户就不必再点。
-    await Future<void>.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
     _terminalFocus.requestFocus();
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    if (!mounted) return;
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+    _kbdShowCount++;
+    // 量"真的弹出来了没有"：紧接着 show 去查必然拿到 false（输入法动画还没开始），
+    // 所以等 250ms 再查 —— 这一行才是验收证据（与 `dumpsys input_method`
+    // 的 `mInputShown` 同义）。
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    if (!mounted) return;
+    final visible = await JuiceSystemUi.isImeVisible();
+    reflowLog(
+      'kbdshow n=$_kbdShowCount visible=${visible ?? 'unknown'} source=$source',
+    );
+
+    // 预测兜底：键盘一直没弹（比如接了硬件键盘）就撤掉预测占位，
+    // 否则终端会永远少一屏内容。这个回调**不延迟任何东西**，只是事后修正。
+    _predictTimer?.cancel();
+    _predictTimer = Timer(const Duration(milliseconds: 2500), () async {
+      if (!mounted) return;
+      final shown = await JuiceSystemUi.isImeVisible();
+      if (shown == true) return;
+      if (_ime.cancelPrediction()) {
+        setState(() {});
+        _syncGeometry('ime-predict-miss');
+        reflowLog('ime prediction dropped (ime never shown)');
+      }
+    });
   }
 
   /// @brief 处理快捷键盘按键：功能键页开关、软键盘开关、其余交给会话发键。
@@ -1026,12 +1190,9 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 构建终端页：透明 AppBar + 终端主体 + 键位条 + 选择提示条 + 教程层。
   @override
   Widget build(BuildContext context) {
-    final settings = SettingsController.instance;
-    final position = settings.terminalKeyboardPosition;
-    // **真正的状态栏高度**。必须在这里（Scaffold 之外）取：Scaffold 会给 body 的
-    // MediaQuery 里再叠加一个 AppBar 高度，body 内读到的 `padding.top` 是
-    // 状态栏 + 56 —— 本页实测 104.8dp，而真正的状态栏只有 48.8dp。
-    final topInset = MediaQuery.paddingOf(context).top;
+    // 唯一的几何来源：键位条 / 终端 / 选择提示条的位置全部由它决定，
+    // 不再由 Column + `MediaQuery.viewInsets` 隐式推导（那会跟着键盘动画每帧变）。
+    final geometry = _geometry;
 
     return PopScope(
       canPop: false,
@@ -1076,57 +1237,63 @@ class _TerminalPageState extends State<TerminalPage> {
           // 上下文菜单提供。此前这里挂了一个 36×48dp（尺寸对齐原版动作按钮
           // `[985,138][1080,264]`）的溢出按钮当可达性兜底，第 31 轮删除。
         ),
-        body: Stack(
-          children: [
-            Column(
-              children: [
-                if (position == 0 && _popupKeyboardVisible && !_connectingNow)
-                  // 终端页是 `extendBodyBehindAppBar: true`（body 从 y=0 开始），
-                  // 键位条放到终端上方时会被状态栏盖掉上半截 —— 用户报的
-                  // "Above Terminal 布局没有显示全"。这里补上**真正的状态栏高度**
-                  // （`topInset`，不是 body 内被 Scaffold 加过 AppBar 高度的那个值）。
-                  Padding(
-                    padding: EdgeInsets.only(top: topInset),
-                    child: _buildKeyRow(),
-                  ),
-                Expanded(
-                  // 原版终端页的窗口从状态栏底边（y=128）开始，
-                  // `o_term.png` 实测第一行墨迹 y=137 = 128 + 9（字形在行内的偏移）。
-                  // 本复刻是 edge-to-edge（body 真的从 y=0 起），所以要自己让出状态栏，
-                  // 否则第 0 行会被状态栏盖掉（实测首行墨迹落在 128）。
-                  child: Padding(
-                    // 键位条在**终端上方**时，它自己已经让出了状态栏高度（上面那个
-                    // `Padding(top: topInset)`）；终端这里再让一次，就会在
-                    // **键位条底端**多出一条和状态栏一样高的空隙 —— 用户报的
-                    // "黑客键盘设置成从终端上面弹出，黑客键盘底端高度会莫名多出来一截"。
-                    // 只有键位条**没在上方**（下置 / 已收起）时终端才需要自己让位。
-                    padding: EdgeInsets.only(
-                      top: (position == 0 && _popupKeyboardVisible)
-                          ? 0
-                          : topInset,
+        // **v2：Scaffold 不再跟着 `viewInsets` 收放 body。**
+        // 键盘让出的高度由几何自己算（`geometry.terminalArea` / `keyBarRect`），
+        // 用的是键盘**终值**，所以动画期间几何恒定、一次动作只 resize 一次。
+        resizeToAvoidBottomInset: false,
+        body: geometry == null
+            ? const SizedBox.shrink()
+            : Stack(
+                clipBehavior: Clip.hardEdge,
+                children: [
+                  // 键位条在终端**上方**（`terminal:keyboard_position == 0`）。
+                  if (geometry.keyBarAbove)
+                    Positioned.fromRect(
+                      rect: geometry.keyBarRect,
+                      child: _buildKeyRow(),
                     ),
-                    // 页面级不再剥夺任何拖动设备：`dragDevices` 一旦为空，普通 shell 就
-                    // 彻底滑不动，而它依赖的"交互式程序"标志会误判/滞留（普通 shell 自己
-                    // 开鼠标上报模式、全屏程序退出未复位、保活会话沿用旧值、页面不重建导致
-                    // 配置过期）。禁滑改为只作用在终端自身的滚动体上（见 `_buildTerminal`），
-                    // 判据用实时的 `terminal.isUsingAltBuffer`。
+                  // 终端主体：位置/高度由几何给出，键盘让位已经算进去了。
+                  Positioned.fromRect(
+                    rect: geometry.terminalArea,
                     child: _buildBody(),
                   ),
-                ),
-                if (position == 1 && _popupKeyboardVisible && !_connectingNow) _buildKeyRow(),
-                // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
-                // 此前它挂在 Column 最前面，跑到了屏幕顶端（用户报的第 1 条）。
-                if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
-              ],
-            ),
-            // 教程层盖在终端之上（原版把它 addView 到根布局并 bringChildToFront，
-            // 所以连键盘条一起盖住）；`tutorial_terminal.xml` 里整层 alpha=0.7。
-            if (_showTutorial)
-              Positioned.fill(
-                child: _TerminalTutorial(onDismiss: _dismissTutorial),
+                  // 键位条在终端**下方**：底端正好压在键盘顶端上（`above=true`）。
+                  if (geometry.keyBarHeight > 0 && !geometry.keyBarAbove)
+                    Positioned.fromRect(
+                      rect: geometry.keyBarRect,
+                      child: _buildKeyRow(),
+                    ),
+                  // 连接中：整块不透明画面盖住键位条与终端（原版那一屏没有键位条）。
+                  // 键位条的位置照样占着（几何里算进去了），这样"连上那一刻"
+                  // 不会因为多出 70dp 而改一次网格。
+                  if (_connectingNow)
+                    Positioned.fill(
+                      child: _ConnectingView(
+                        message: _controller.progress,
+                        log: _controller.connectLog,
+                        host: widget.connection.address.isEmpty
+                            ? widget.connection.nickname
+                            : widget.connection.nickname.isNotEmpty
+                                ? widget.connection.nickname
+                                : widget.connection.address,
+                      ),
+                    ),
+                  // 选择提示条贴在键盘顶端（没有键盘时就是屏幕最下方）。
+                  if (_selectingStart || _selectingEnd)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: geometry.screen.height - geometry.imeTop,
+                      child: _buildSelectionBanner(),
+                    ),
+                  // 教程层盖在最上面（原版把它 addView 到根布局并 bringChildToFront，
+                  // 所以连键盘条一起盖住）；`tutorial_terminal.xml` 里整层 alpha=0.7。
+                  if (_showTutorial)
+                    Positioned.fill(
+                      child: _TerminalTutorial(onDismiss: _dismissTutorial),
+                    ),
+                ],
               ),
-          ],
-        ),
       ),
     );
   }
@@ -1305,7 +1472,7 @@ class _TerminalPageState extends State<TerminalPage> {
         !_selectingEnd &&
         _controller.terminal.mouseMode != MouseMode.none &&
         event.delta.dy != 0) {
-      final size = _terminalLayoutSize;
+      final size = _geometry?.terminalArea.size;
       final terminal = _controller.terminal;
       if (size != null && terminal.viewHeight > 0) {
         final cellHeight =
@@ -1388,6 +1555,8 @@ class _TerminalPageState extends State<TerminalPage> {
       _swipeStart = null;
       _swipeStartAt = null;
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+      // 键位条高度是几何输入：显/隐切换 = 一次 resize（原版也一样）。
+      _syncGeometry('keybar');
       return;
     }
     _handleHorizontalSwipe(event);
@@ -1454,30 +1623,12 @@ class _TerminalPageState extends State<TerminalPage> {
         // 多出一行，粘底显示又把第一行顶到状态栏之外 —— 这正是用户实测的
         // "连接成功终端显示内容不完全，被状态栏遮挡；点一次键位条
         // （触发一次布局变化）后内容显示恢复正常"。
-        // 连接画面是整块不透明径向渐变（`_ConnectingView`），终端在其后看不见，
-        // 观感与改动前完全一致。
-        return Stack(
-          children: [
-            // 连接期间终端整块隐掉（不是从树里摘掉，否则拿不到真实行列数）。
-            //
-            // 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，前面那条
-            // "先布局再收第一个字节"的约束就白写了。整块透明后，终端下面的
-            // hacker keyboard 也一并看不见 —— 原版连接中只有黑底 + 柠檬 + 文案，
-            // 没有键位条。
-            Positioned.fill(child: Opacity(opacity: 0, child: _buildTerminal())),
-            Positioned.fill(
-              child: _ConnectingView(
-                message: _controller.progress,
-                log: _controller.connectLog,
-                host: widget.connection.address.isEmpty
-                    ? widget.connection.nickname
-                    : widget.connection.nickname.isNotEmpty
-                        ? widget.connection.nickname
-                        : widget.connection.address,
-              ),
-            ),
-          ],
-        );
+        //
+        // 连接画面本身由 `build` 里那层全屏 `_ConnectingView` 画在键位条之上
+        // （原版连接中只有黑底 + 柠檬 + 文案，没有键位条），这里只负责让终端
+        // 先完成布局 —— 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，
+        // 前面那条"先布局再收第一个字节"的约束就白写了。
+        return Opacity(opacity: 0, child: _buildTerminal());
       case TerminalSessionState.failed:
         return _FailureView(
           failure: _controller.failure,
@@ -1491,65 +1642,14 @@ class _TerminalPageState extends State<TerminalPage> {
 
   /// @brief 构建终端主体（xterm `TerminalView` 子树）。
   Widget _buildTerminal() {
-    final settings = SettingsController.instance;
-    // 选择过程中把边距放宽到 `terminal:margin_selection`，便于选到边缘字符。
-    final selecting = _selectingStart || _selectingEnd;
-    final margin = selecting && settings.terminalMarginSelection > 0
-        ? settings.terminalMarginSelection
-        : settings.terminalMargin;
-
-    // 单元格像素尺寸：与 xterm 内部同一份算法。用它把内边距补成"整数行/列"，
-    // 否则视口高度不是行高整数倍，滚到底时首行会被切成半行（真机横屏实测：
-    // 顶部字符显示不全 + 残留脏字）。余量落到右下角，与原版整行滚动一致。
-    final cell = terminalCellSize(
-      _controller.textStyle,
-      MediaQuery.textScalerOf(context),
-    );
+    final geometry = _geometry;
+    if (geometry == null) return const SizedBox.shrink();
 
     return Stack(
       children: [
         Positioned.fill(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // 视口尺寸变化（旋转屏幕、键位条切换、软键盘起落）后重新贴底。
-              // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
-              // 那时 xterm 才算完新的行列数。
-              final size = Size(constraints.maxWidth, constraints.maxHeight);
-              // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
-              // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
-              // 滚到底时首行不会再被切成半行（真机横屏上那截"脏字"就是它）。
-              if (cell.width > 0 && cell.height > 0) {
-                final fit = fitTerminalGrid(
-                  available: size,
-                  cell: cell,
-                  margin: margin.toDouble(),
-                );
-                final extraX = size.width - fit.width;
-                final extraY = size.height - fit.height;
-                _terminalViewPadding = EdgeInsets.fromLTRB(
-                  margin.toDouble(),
-                  margin.toDouble(),
-                  margin + (extraX > 0 ? extraX : 0),
-                  margin + (extraY > 0 ? extraY : 0),
-                );
-                _cellSizePx = cell;
-              }
-              if (_terminalLayoutSize != size) {
-                final first = _terminalLayoutSize == null;
-                _terminalLayoutSize = size;
-                // 布局**之后**再量一次：xterm 的 resize 发生在布局里，构建期读到的
-                // 行列数永远落后一拍（旋转问题的诊断就卡在这里）。
-                WidgetsBinding.instance.addPostFrameCallback(
-                  (_) => _afterLayout(first ? 'first' : 'resize'),
-                );
-              }
-              // 一次性几何诊断：用来定位"终端内容不从顶端开始"（用户报的第 1 条）。
-              // 画布确实从 y=128 起（与原版一致），但第一行内容落在 y=241/274，
-              // 而且即使发过 `ESC c ESC[2J ESC[3J ESC[H` 把光标归位到 (0,0) 之后，
-              // 回显仍在 y=274 —— 所以偏移发生在终端内部，需要行列数/单元格高度
-              // 与控件高度对账才能判定是"缓冲区多了空行"还是"绘制原点被推低"。
-              // 几何诊断：数值变化时打一行（首次构建时终端还是 xterm 的默认
-              // 80×24，resize 发生在布局之后，所以要连着两次都看到才完整）。
+          child: Builder(
+            builder: (context) {
               return Listener(
                 // 这个 key 是诊断用的锚点（第 60 轮）：用来在集成测试里判定
                 // "屏幕上那份 TerminalView 是否真的在这段子树里"。
@@ -1619,7 +1719,13 @@ class _TerminalPageState extends State<TerminalPage> {
                     theme: _controller.surfaceTheme,
                     textStyle: _controller.textStyle,
                     focusNode: _terminalFocus,
-                    padding: _terminalViewPadding,
+                    // 内边距由几何给出：把不足一格/一行的余量吃掉，视口正好
+                    // `columns × rows`，与发给 PTY 的行列数严格恒等。
+                    padding: geometry.viewPadding,
+                    // **v2：尺寸由几何显式驱动**（`_applyGrid` →
+                    // `TerminalGridResize.apply`）。关掉 xterm 在布局里自己
+                    // resize，才能保证"网格 == PTY"以及零内容丢失（自己重建缓冲）。
+                    autoResize: false,
                     deleteDetection: true,
                     keyboardType: TextInputType.text,
                     // 原版在备用屏（htop / vim / man 这类交互命令）里**不**把竖向滑动
