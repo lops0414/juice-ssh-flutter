@@ -119,6 +119,17 @@ class SettingsController extends ChangeNotifier {
   /// @brief `terminal:ime_height_land` —— 横屏的输入法高度（与竖屏不同）。
   static const keyTerminalImeHeightLandscape = 'terminal:ime_height_land';
 
+  /// @brief `terminal:ime_height_x10` —— 竖屏输入法高度，单位 **0.1dp**。
+  ///
+  /// 存 0.1dp 而不是整数 dp：实测稳定值是 312.4，按整数存就变成 312，几何里的
+  /// `imeTop` 比真实键盘上沿多出 0.4dp（键位条与键盘之间露 1px，`above=true` 靠
+  /// 0.5dp 容差勉强成立）。旧键 [keyTerminalImeHeight] 只作为回退读取，不再写。
+  static const keyTerminalImeHeightTenths = 'terminal:ime_height_x10';
+
+  /// @brief `terminal:ime_height_land_x10` —— 横屏输入法高度，单位 0.1dp。
+  static const keyTerminalImeHeightLandscapeTenths =
+      'terminal:ime_height_land_x10';
+
   // -------------------------------------------------------------- 读取器 --
 
   /// @brief 读原始字符串值；缺失时返回 null。
@@ -285,6 +296,35 @@ class SettingsController extends ChangeNotifier {
   /// @brief 写横屏输入法高度。
   Future<void> setTerminalImeHeightLandscape(int value) =>
       setInt(keyTerminalImeHeightLandscape, value);
+
+  /// @brief 已测到的竖屏输入法高度（dp，0.1 精度）；无缓存返回 null。
+  ///
+  /// 优先读 0.1dp 编码的新键；旧键（整数 dp）只作回退，保证升级安装后
+  /// 第一次启动就仍然有预测值可用。
+  double? get terminalImeHeightPortraitExact {
+    final tenths = intOrNull(keyTerminalImeHeightTenths);
+    if (tenths != null && tenths > 0) return tenths / 10.0;
+    final legacy = intOrNull(keyTerminalImeHeight);
+    if (legacy != null && legacy > 0) return legacy.toDouble();
+    return null;
+  }
+
+  /// @brief 已测到的横屏输入法高度（dp，0.1 精度）。
+  double? get terminalImeHeightLandscapeExact {
+    final tenths = intOrNull(keyTerminalImeHeightLandscapeTenths);
+    if (tenths != null && tenths > 0) return tenths / 10.0;
+    final legacy = intOrNull(keyTerminalImeHeightLandscape);
+    if (legacy != null && legacy > 0) return legacy.toDouble();
+    return null;
+  }
+
+  /// @brief 写竖屏输入法高度（0.1dp 精度）。
+  Future<void> setTerminalImeHeightPortraitExact(double value) =>
+      setInt(keyTerminalImeHeightTenths, (value * 10).round());
+
+  /// @brief 写横屏输入法高度（0.1dp 精度）。
+  Future<void> setTerminalImeHeightLandscapeExact(double value) =>
+      setInt(keyTerminalImeHeightLandscapeTenths, (value * 10).round());
 
   /// @brief `terminal:autocomplete` —— **原版从不读取这个键**。
   ///

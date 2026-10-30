@@ -94,10 +94,10 @@ void main() {
   });
 
   test('键盘终值有缓存时，动画中间帧完全不改变几何（0 次 resize）', () {
-    final saved = <String, int>{};
+    final saved = <String, double>{};
     final imeModel = TerminalImeInsets(
       readCached: ({required bool landscape}) => 336,
-      saveCached: ({required bool landscape, required int height}) {
+      saveCached: ({required bool landscape, required double height}) {
         saved[landscape ? 'land' : 'port'] = height;
       },
     );
@@ -126,10 +126,10 @@ void main() {
   });
 
   test('键盘收起后终值回到 0，并把学到的高度落盘', () {
-    final saved = <String, int>{};
+    final saved = <String, double>{};
     final imeModel = TerminalImeInsets(
       readCached: ({required bool landscape}) => null,
-      saveCached: ({required bool landscape, required int height}) {
+      saveCached: ({required bool landscape, required double height}) {
         saved['port'] = height;
       },
     );

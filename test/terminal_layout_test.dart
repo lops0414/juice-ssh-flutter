@@ -154,8 +154,8 @@ Widget _harness({
 void main() {
   test('预测在"首帧 insets 还是 0"时不被清掉，只有落空才由 cancelPrediction 撤掉', () {
     final model = TerminalImeInsets(
-      readCached: ({required bool landscape}) => _imeSettled.round(),
-      saveCached: ({required bool landscape, required int height}) {},
+      readCached: ({required bool landscape}) => _imeSettled,
+      saveCached: ({required bool landscape, required double height}) {},
     );
     addTearDown(model.dispose);
 
@@ -259,8 +259,8 @@ void main() {
     final scroll = ScrollController();
     final imeModel = TerminalImeInsets(
       // 缓存命中：终值已知（上一次稳定高度）。
-      readCached: ({required bool landscape}) => _imeSettled.round(),
-      saveCached: ({required bool landscape, required int height}) {},
+      readCached: ({required bool landscape}) => _imeSettled,
+      saveCached: ({required bool landscape, required double height}) {},
     );
     final grid = TerminalGridBinding(terminal: terminal, ime: imeModel);
     addTearDown(() {
@@ -327,6 +327,9 @@ void main() {
     expect(ptyRows, terminal.viewHeight);
     // 终值几何里的键盘高度是持久化终值，不是逐帧实测值。
     expect(grid.geometry!.imeHeight, _imeSettled);
+    // 终值模型在"动画停下"的结算里会挂一个 140ms 定时器（热路径自愈用），
+    // 测试必须在 body 结束前释放它，否则 `_verifyInvariants` 报 pending timer。
+    imeModel.dispose();
   });
 
   testWidgets('没有预测时：只在键盘出现的那一帧改一次，之后 5 帧不动', (tester) async {
@@ -343,8 +346,8 @@ void main() {
     final controller = TerminalController();
     final scroll = ScrollController();
     final imeModel = TerminalImeInsets(
-      readCached: ({required bool landscape}) => _imeSettled.round(),
-      saveCached: ({required bool landscape, required int height}) {},
+      readCached: ({required bool landscape}) => _imeSettled,
+      saveCached: ({required bool landscape, required double height}) {},
     );
     final grid = TerminalGridBinding(terminal: terminal, ime: imeModel);
     addTearDown(() {
@@ -402,5 +405,6 @@ void main() {
     }
     expect(ptyColumns, terminal.viewWidth);
     expect(ptyRows, terminal.viewHeight);
+    imeModel.dispose();
   });
 }

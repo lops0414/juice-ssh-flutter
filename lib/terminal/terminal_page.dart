@@ -236,13 +236,31 @@ class _TerminalPageState extends State<TerminalPage> {
   String _lastObservedLog = '';
 
   /// @brief `TextInput.show()` 调用次数（验收项：一次用户动作只允许 1 次）。
+  ///
+  /// `_kbdShowInAction` 是**本次动作**内的次数（每个动作开始时归零），
+  /// `_kbdShowCount` 是页面打开以来的累计值。
   int _kbdShowCount = 0;
+  int _kbdShowInAction = 0;
+
+  /// @brief 终端输入是否已就绪（会话已连上）。
+  ///
+  /// 就绪前不把真实 `viewInsets` 喂给键盘终值模型：那段时间的 insets 属于
+  /// "上一个对话框的输入法"（实测 `35.8 → 12.2 → 0`，键盘其实正要弹），
+  /// 会被误判成键盘收起 → 一次进终端白改两次网格（2 个多余 window-change）。
+  bool get _terminalInputReady {
+    final state = _controller.state;
+    return state == TerminalSessionState.connected ||
+        state == TerminalSessionState.closed;
+  }
 
   /// @brief 预测键盘的兜底：键盘一直不弹就撤掉占位（不影响建连速度）。
   Timer? _predictTimer;
 
-  /// @brief 第一次同步几何时要先做键盘预测（新建会话才预测）。
-  bool _predictImeOnFirstSync = false;
+  /// @brief 键盘高度预测是否已经生效（新建会话才预测，且只生效一次）。
+  ///
+  /// 置 true 的两个时机：① 真的从缓存里预测到了高度；② 键盘已经自行弹出
+  /// （此时 `_ime.height` 由真实 insets 决定，不再需要预测）。
+  bool _imePredicted = false;
 
 
 
@@ -314,13 +332,18 @@ class _TerminalPageState extends State<TerminalPage> {
     // 让出多少高度 —— 详见 `terminal_ime_insets.dart` 的注释。
     _ime = TerminalImeInsets(
       readCached: ({required bool landscape}) => landscape
-          ? SettingsController.instance.terminalImeHeightLandscape
-          : SettingsController.instance.terminalImeHeightPortrait,
-      saveCached: ({required bool landscape, required int height}) {
+          ? SettingsController.instance.terminalImeHeightLandscapeExact
+          : SettingsController.instance.terminalImeHeightPortraitExact,
+      saveCached: ({required bool landscape, required double height}) {
         unawaited(landscape
-            ? SettingsController.instance.setTerminalImeHeightLandscape(height)
-            : SettingsController.instance.setTerminalImeHeightPortrait(height));
+            ? SettingsController.instance
+                .setTerminalImeHeightLandscapeExact(height)
+            : SettingsController.instance
+                .setTerminalImeHeightPortraitExact(height));
       },
+      // "键盘收起"必须问系统（`dumpsys input_method` 的 `mInputShown` 同源），
+      // 因为过渡期的 `viewInsets` 会说谎（实测 14.5 之后 75ms 又变回 193.9）。
+      probeImeVisible: JuiceSystemUi.isImeVisible,
     );
     // 网格绑定：把"输入 → 终值几何 → 一次 resize"这段逻辑独立出去（可单测）。
     _grid = TerminalGridBinding(terminal: _controller.terminal, ime: _ime);
@@ -334,12 +357,16 @@ class _TerminalPageState extends State<TerminalPage> {
     SettingsController.instance.addListener(_onSettingsChanged);
     // 转屏"调整完成"信号：原生 onConfigurationChanged 一次转屏只回调一次，
     // 用它当几何重算的触发点，转屏动画的十几个中间尺寸一个都不参与。
-    _windowConfig.onChanged = (_) {
+    // **它只提供时机，不提供尺寸**（尺寸只有一个来源：`MediaQuery.size`），
+    // 所以这次重算在尺寸没到时是幂等的空操作，不会多算一次网格。
+    _windowConfig.onChanged = () {
       if (!mounted) return;
       _syncGeometry('config');
     };
     unawaited(_windowConfig.start());
-    _predictImeOnFirstSync = acquired.created;
+    // 只有**新建**会话才会在连上后自动弹键盘；重新附着到一个已经在跑的会话
+    // 不该预测（否则一进页面就把网格按"键盘已弹"缩小一屏）。
+    _imePredicted = !acquired.created;
     if (acquired.created) {
       // 建连过程可能弹对话框，等首帧渲染完再开始，避免在 initState 期间弹窗。
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -390,18 +417,36 @@ class _TerminalPageState extends State<TerminalPage> {
     _cellSizePx = cell;
 
     final landscape = data.size.width > data.size.height;
-    if (_predictImeOnFirstSync) {
-      _predictImeOnFirstSync = false;
-      // 预测**只**用来让建 shell 的初始行列数等于终值（启动 0 个 window-change），
-      // 它不再影响任何盒子摆位 —— 键位条/终端区的位置由 Scaffold 决定。
-      _ime.predict(landscape: landscape);
+    // 预测键盘高度：**每次结算都可以重试**，直到真的拿到缓存值。
+    //
+    // 只在"页面第一次结算"里试一次不够：`SettingsController` 的 config 表是异步
+    // 加载的，慢启动时首帧读到的仍是 null（实测 3127 第 3 次启动：首帧没预测 →
+    // 先按 87x77 建 shell，键盘弹上来再改成 87x45 = 2 个 window-change）。
+    // 一旦预测成功、或键盘已自行弹出，就不再重试 —— 否则用户收起键盘之后会被
+    // "重新预测"顶回去。这里**不**挂兜底定时器（`_showSoftKeyboard` 那条已经在
+    // 连上后挂了），不给启动路径加任何等待。
+    if (!_imePredicted) {
+      if (_ime.keyboardUp) {
+        _imePredicted = true;
+      } else {
+        _ime.predict(landscape: landscape);
+        if (_ime.height > 0) _imePredicted = true;
+      }
     }
 
     final position = SettingsController.instance.terminalKeyboardPosition;
     // 键位条高度**不跟着连接状态变**：连接中它虽然不显示，但网格照样按它有键位条
     // 来算 —— 否则"连上那一刻"就会因为多出 70dp 而改一次网格（多余 window-change）。
     final keyBarVisible = position != 2 && _popupKeyboardVisible;
-    final screen = _canonicalScreen(data);
+    // **几何只有一个尺寸来源：Flutter 窗口（`MediaQuery.size`，含状态栏）。**
+    //
+    // 第 361 轮修掉的 bug：这里原来用 `_canonicalScreen()`，在"配置通道给出的
+    // 尺寸与窗口尺寸不一致"时改用原生配置的尺寸（`411x842`，已扣状态栏），
+    // 于是几何函数又让出一次状态栏（扣两次）、`imeTop` 比真实键盘顶端低 48.3dp、
+    // 启动首帧与配置信号后各算一次网格（`applied=2`）。
+    // 现在原生 `onConfigurationChanged` **只当"调整完成"信号**（见
+    // `window_config.dart`），一个尺寸都不提供。
+    final screen = data.size;
     _screenSize = screen;
 
     final changed = _grid.sync(
@@ -409,7 +454,12 @@ class _TerminalPageState extends State<TerminalPage> {
       topInset: data.viewPadding.top,
       landscape: landscape,
       // 逐帧实测值：只喂给终值模型做跃迁判定，不参与行数计算。
-      rawIme: data.viewInsets.bottom,
+      //
+      // **连接成功之前一律喂 0**：进终端那一刻的 insets 是上一个对话框残留的
+      // 输入法高度（实测 `35.8 → 12.2 → 0`，键盘其实正要弹），把它当真会立刻
+      // 按"键盘收起"改一次网格、随后又改回来 —— 一次进终端白改两次
+      // （多余 `window-change` + 重复提示符）。这期间几何就用预测值。
+      rawIme: _terminalInputReady ? data.viewInsets.bottom : 0,
       keyBarHeight: keyBarVisible ? HackerKeyboard.height : 0,
       keyBarAbove: position == 0,
       cell: cell,
@@ -438,24 +488,6 @@ class _TerminalPageState extends State<TerminalPage> {
     _diagGeometry(trigger, geometry, data);
   }
 
-  /// @brief 几何用的窗口尺寸（**终值**）。
-  ///
-  /// 转屏时 `MediaQuery.size` 会逐帧连续变化（实测一次转屏十几个中间尺寸），
-  /// 而原生 `onConfigurationChanged` 只在配置真正切换时给一次新方向的全屏尺寸。
-  /// 所以：
-  /// * 两边方向一致且数值已追上（差 ≤ 2dp）→ 用精确的 `MediaQuery.size`；
-  /// * 否则（转屏动画中间帧）→ 用配置给出的终值。
-  Size _canonicalScreen(MediaQueryData media) {
-    final config = _windowConfig.size;
-    if (config == null) return media.size;
-    final configLandscape = config.width > config.height;
-    final mediaLandscape = media.size.width > media.size.height;
-    final caughtUp = (media.size.width - config.width).abs() <= 2 &&
-        (media.size.height - config.height).abs() <= 2;
-    if (configLandscape == mediaLandscape && caughtUp) return media.size;
-    return config;
-  }
-
   /// @brief 请求重建（在构建期调用时是空操作：这一帧本来就会 build）。
   void _requestRebuild() {
     if (!mounted) return;
@@ -473,12 +505,12 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!kReflowDiag) return;
     // 每次观测到的输入（尺寸/状态栏/键盘原值）变化各打一行：转屏动画里那串
     // 中间尺寸会原样留在日志里，用来证明它们**没有**触发 resize。
-    final config = _windowConfig.size;
+    // `cfg=#N` 是原生"调整完成"信号的计数（只计数、不提供尺寸）。
     final observed = 'size=${media.size.width.toStringAsFixed(1)}x'
         '${media.size.height.toStringAsFixed(1)} '
         'pad=${media.viewPadding.top.toStringAsFixed(1)} '
         'imeRaw=${media.viewInsets.bottom.toStringAsFixed(1)} '
-        'config=${config == null ? 'none' : '${config.width.toStringAsFixed(0)}x${config.height.toStringAsFixed(0)}'} '
+        'cfg=#${_windowConfig.signals} '
         '${_ime.debugState} src=$trigger';
     if (observed != _lastObservedLog) {
       _lastObservedLog = observed;
@@ -835,6 +867,8 @@ class _TerminalPageState extends State<TerminalPage> {
       reflowLog('kbdshow skipped source=$source reason=no_keyboard_focus');
       return;
     }
+    // 新动作开始：本次动作内的 show 计数归零（AGENTS.md 第 5 条，恒为 1）。
+    _kbdShowInAction = 0;
     _softKeyboardVisible = true;
     _terminalFocus.requestFocus();
     // 焦点 attach 存在时序差，先等焦点落地再要求显示：紧接着 requestFocus()
@@ -852,6 +886,7 @@ class _TerminalPageState extends State<TerminalPage> {
     await Future<void>.delayed(const Duration(milliseconds: 120));
     if (!mounted) return;
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+    _kbdShowInAction++;
     _kbdShowCount++;
     // 量"真的弹出来了没有"：紧接着 show 去查必然拿到 false（输入法动画还没开始），
     // 所以等 250ms 再查 —— 这一行才是验收证据（与 `dumpsys input_method`
@@ -860,14 +895,26 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!mounted) return;
     final visible = await JuiceSystemUi.isImeVisible();
     reflowLog(
-      'kbdshow n=$_kbdShowCount visible=${visible ?? 'unknown'} source=$source',
+      // `n` 是**本次动作**内的 show 次数（AGENTS.md 第 5 条要求恒为 1），
+      // `total` 是页面打开以来的累计值（诊断对齐用）。
+      'kbdshow n=$_kbdShowInAction total=$_kbdShowCount '
+      'visible=${visible ?? 'unknown'} source=$source',
     );
 
-    // 预测兜底：键盘一直没弹（比如接了硬件键盘）就撤掉预测占位，
-    // 否则终端会永远少一屏内容。这个回调**不延迟任何东西**，只是事后修正。
+    _armPredictionFallback();
+  }
+
+  /// @brief 键盘预测的兜底：2.5s 内没看到任何 insets 就撤掉预测占位。
+  ///
+  /// 只在"预测了键盘、但键盘其实没弹"（接了硬件键盘等）时生效；**不延迟任何东西**，
+  /// 只是事后修正一次几何。两条预测入口（进入终端的自动 show、点终端/键位条键）
+  /// 共用它，避免各写一份。
+  void _armPredictionFallback() {
     _predictTimer?.cancel();
     _predictTimer = Timer(const Duration(milliseconds: 2500), () async {
       if (!mounted) return;
+      // 已经看到 insets 了（键盘在弹）就别撤预测，哪怕系统还没报可见。
+      if (_ime.lastRaw > 0) return;
       final shown = await JuiceSystemUi.isImeVisible();
       if (shown == true) return;
       if (_ime.cancelPrediction()) {
@@ -1543,9 +1590,24 @@ class _TerminalPageState extends State<TerminalPage> {
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
+      // **同一次点击只允许一次结算 / 一个 window-change**（AGENTS.md 第 2 条）。
+      //
+      // 这一下同时改两个几何输入：
+      //  1. 键位条显隐（`_popupKeyboardVisible` 取反）；
+      //  2. 软键盘 —— `TerminalView` 的 `_onTapDown` 已经 `requestKeyboard()`，
+      //     几帧后 insets 就会到 312.4。
+      // 若只按"键位条 + 当前 ime=0"算，先 resize 到 87x84、等 insets 上来再
+      // resize 到 87x52 —— 实测一次点击 2 个 window-change（WC #2/#3）。
+      // 所以先把键盘终值预测上，再**只结算一次**：87x77 → 87x52；随后动画走到
+      // 312.4 时几何已经幂等，不再发 window-change。
+      if (_ime.height <= 0) {
+        _ime.predict(landscape: _screenSize.width > _screenSize.height);
+        _armPredictionFallback();
+        reflowLog('kbd predict source=tap (键位条同步翻转，合并成一次 resize)');
+      }
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
-      // 键位条高度是几何输入：显/隐切换 = 一次 resize（原版也一样）。
-      _syncGeometry('keybar');
+      // 键位条高度与键盘终值一起进这次结算。
+      _syncGeometry('keybar+tap');
       return;
     }
     _handleHorizontalSwipe(event);

@@ -12,7 +12,8 @@ import 'terminal_ime_insets.dart';
 /// 输入里唯一逐帧变化的量是 [sync] 的 `rawIme`（真实 `viewInsets.bottom`）：
 /// 它**只**喂给 [TerminalImeInsets] 做"0 ↔ 正"跃迁判定，绝不参与行数计算；
 /// 行数用的是 [TerminalImeInsets.height]（终值：上次持久化的稳定高度，冷启动
-/// 时是本次动画停下后的峰值）。所以连续 6 帧插值只会得到同一份几何。
+/// 时是本次动画停下那一刻的 raw —— **不是峰值**）。所以连续 6 帧插值只会得到
+/// 同一份几何。
 ///
 /// 盒子（键位条/终端区）的位置与高度由 `TerminalBodyLayout` 交给 Scaffold 决定，
 /// 与本类无关：动画期间盒子可能比网格大一点或小一点，允许。
