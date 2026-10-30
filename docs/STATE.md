@@ -174,3 +174,30 @@
 
 真机（density/输入法/省电策略不同）；alt buffer 不重排（夹具无 vim/top）；"横屏长行贴右边缘"本语料物理上做不到
 （最长 51 格 < 107 列，能证明的是"折行消失 + hash 不变"）；首次安装的无缓存补偿路径；启动 A/B（vs 3148/3154）。
+
+---
+
+## 13. 交付结果（2026-10-30 23:36，构建 3164，最终版）
+
+**代码**：`fix/terminal-v2` @ `7357143`（"行首不留贴边缘 + 键位条标签不再被裁"），工作区干净，未 push。
+**APK**：`D:\dev\wt-rotate\build\app\outputs\flutter-apk\app-release.apk`，`versionCode=3164`（70.4MB，23:35:39），模拟器已装。
+
+### 本轮修复（我自己截图复核后打回的两处）
+
+| 缺陷 | 根因 | 修法 | 证据 |
+|---|---|---|---|
+| B 键位条标签被裁（`Ho`/`PgU`/`PgD`） | 每键 `Expanded` 等分，模拟器 density 720（逻辑宽 240dp）时每键仅 30dp，`Home` 需 ~30.4dp → `clip` 截断 | `_Key` 的 `Text` 套 `FittedBox(scaleDown)`，放不下等比缩小，标签永远完整 | `.research/fixB-kbd2.png`（已复原 `Home/End/PgUp/PgDn`） |
+| A 行首贴边 | **经像素比对不是回归**：3148 基准图行首同样 x=0（字形左 bearing 为 0） | 横向余量改为左右平分，行首墨迹 x=0→2 | `.research/fixA-portrait.png` / `cmp-front.png` |
+
+### 已复核的验收数据（模拟器 density 420 = 与手机同 411dp，1080×2400）
+
+- 启动：`shell opened +787ms`、`windowChanges=0`、`same=true`；夹具侧 WC=0
+- 键盘弹/收：各 1 WC；`kbdshow n=1`；行数 48↔14；键位条贴键盘上沿、标签完整
+- 转屏：`cols=51 ↔ 107`，`chars=491` 恒定、`nowrapHash=1165744385` 恒定，`reflow … intact=true`
+- 压力：20 次往返 0 失败、追加 30 次 0 失败、键盘弹着 5 次 0 失败（构建 3161 测得，reflow/状态机本轮未改）
+- 退出：`home_frame +7ms`；`flutter analyze` 无问题
+
+### 未验证
+
+真机（OnePlus 12 / density 420）实际观感与输入法高度；alt buffer 不重排（夹具无 vim/top）；
+"横屏长行贴右边缘"本语料物理上做不到（最长 51 格 < 107 列）；首次安装无缓存补偿路径；启动 A/B（vs 3148）。
