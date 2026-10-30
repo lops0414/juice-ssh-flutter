@@ -27,6 +27,8 @@ import 'bell_notifications.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
+import 'terminal_body_layout.dart';
+import 'terminal_grid_binding.dart';
 import 'terminal_grid_resize.dart';
 import 'terminal_geometry.dart';
 import 'terminal_ime_insets.dart';
@@ -206,17 +208,26 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 转屏"调整完成"信号（原生 `onConfigurationChanged`）。
   final WindowConfigWatcher _windowConfig = WindowConfigWatcher();
 
-  /// @brief 当前几何 —— 全页唯一的尺寸来源（[computeTerminalGeometry] 的结果）。
+  /// @brief 当前几何 —— 算网格用的终值几何（**不再用于摆盒子**）。
   TerminalGeometry? _geometry;
+
+  /// @brief 网格绑定：输入 → 终值几何 → 一次 resize（可单测）。
+  late final TerminalGridBinding _grid;
+
+  /// @brief 最近一次同步用的终值窗口尺寸（诊断：键位条真实位置的参照系）。
+  Size _screenSize = Size.zero;
+
+  /// @brief 键位条的渲染锚点：诊断时从渲染树量它的真实 rect。
+  final GlobalKey _keyBarKey = GlobalKey();
+
+  /// @brief 上一次打日志的键位条真实位置。
+  String _lastKeyBarLog = '';
 
   /// @brief 缓存的 `FlutterView`，用来随时读**最新**的 `MediaQueryData`。
   ///
   /// 不用 `MediaQuery.of(context)` 读值：它在"帧已构建、新 insets 才到"的窗口里
   /// 是上一帧的旧值；`MediaQueryData.fromView(view)` 永远是最新的一手数据。
   ui.FlutterView? _view;
-
-  /// @brief 几何应用次数（每次 = 网格变了一次）。
-  int _layoutApplied = 0;
 
   /// @brief 上一次打日志的几何摘要，避免同一帧重复刷屏。
   String _lastLayoutLog = '';
@@ -311,6 +322,8 @@ class _TerminalPageState extends State<TerminalPage> {
             : SettingsController.instance.setTerminalImeHeightPortrait(height));
       },
     );
+    // 网格绑定：把"输入 → 终值几何 → 一次 resize"这段逻辑独立出去（可单测）。
+    _grid = TerminalGridBinding(terminal: _controller.terminal, ime: _ime);
     // 冷启动学到终值（全新安装的第一次弹键盘）后重排一次。
     _ime.onColdResolved = () {
       if (!mounted) return;
@@ -379,38 +392,49 @@ class _TerminalPageState extends State<TerminalPage> {
     final landscape = data.size.width > data.size.height;
     if (_predictImeOnFirstSync) {
       _predictImeOnFirstSync = false;
-      // 进终端默认会弹键盘 → 用上次的稳定高度占位。这样建 shell 用的行列数
-      // 与首帧真实布局本来就一致：启动阶段 0 个 window-change。
+      // 预测**只**用来让建 shell 的初始行列数等于终值（启动 0 个 window-change），
+      // 它不再影响任何盒子摆位 —— 键位条/终端区的位置由 Scaffold 决定。
       _ime.predict(landscape: landscape);
     }
-    final ime = _ime.observe(landscape: landscape, raw: data.viewInsets.bottom);
 
     final position = SettingsController.instance.terminalKeyboardPosition;
-    // 键位条高度**不跟着连接状态变**：连接中它虽然不显示，但位置照样占着 ——
-    // 否则"连上那一刻"就会因为多出 70dp 而改一次网格（一次多余的 window-change）。
-    // 连接中的整块画面由 `build` 里那层不透明的 `_ConnectingView` 盖住。
+    // 键位条高度**不跟着连接状态变**：连接中它虽然不显示，但网格照样按它有键位条
+    // 来算 —— 否则"连上那一刻"就会因为多出 70dp 而改一次网格（多余 window-change）。
     final keyBarVisible = position != 2 && _popupKeyboardVisible;
     final screen = _canonicalScreen(data);
+    _screenSize = screen;
 
-    final geometry = computeTerminalGeometry(
+    final changed = _grid.sync(
       screen: screen,
       topInset: data.viewPadding.top,
-      imeHeight: ime,
+      landscape: landscape,
+      // 逐帧实测值：只喂给终值模型做跃迁判定，不参与行数计算。
+      rawIme: data.viewInsets.bottom,
       keyBarHeight: keyBarVisible ? HackerKeyboard.height : 0,
       keyBarAbove: position == 0,
       cell: cell,
       margin: _terminalMargin,
     );
 
-    // 退化尺寸（转屏动画的中间态）不参与任何计算：网格保持上一个完好值。
-    if (geometry.columns < kMinTerminalColumns ||
-        geometry.rows < kMinTerminalRows) {
-      reflowLog('skip grid=${geometry.columns}x${geometry.rows} $trigger');
+    final geometry = _grid.geometry;
+    if (geometry == null) {
+      reflowLog('skip grid=${_grid.skipped} $trigger');
       return;
     }
-
     _geometry = geometry;
-    _applyGrid(geometry, trigger);
+
+    if (changed) {
+      // 记录"终值网格"，供 `REFLOW shell open predicted=` 对账。
+      _controller.predictedGrid = '${geometry.columns}x${geometry.rows}';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _clampTerminalScroll();
+        _diagKeyBarReal();
+      });
+      _requestRebuild();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _diagKeyBarReal());
+    }
     _diagGeometry(trigger, geometry, data);
   }
 
@@ -430,30 +454,6 @@ class _TerminalPageState extends State<TerminalPage> {
         (media.size.height - config.height).abs() <= 2;
     if (configLandscape == mediaLandscape && caughtUp) return media.size;
     return config;
-  }
-
-  /// @brief 网格变了就改一次（改网格 + 重建缓冲 + 发 PTY 尺寸，三者原子）。
-  void _applyGrid(TerminalGeometry geometry, String trigger) {
-    final terminal = _controller.terminal;
-    if (terminal.viewWidth == geometry.columns &&
-        terminal.viewHeight == geometry.rows) {
-      return;
-    }
-    _layoutApplied++;
-    TerminalGridResize.apply(
-      terminal,
-      geometry.columns,
-      geometry.rows,
-      pixelWidth: (geometry.columns * _cellSizePx.width).round(),
-      pixelHeight: (geometry.rows * _cellSizePx.height).round(),
-    );
-    // 记录"终值网格"，供 `REFLOW shell open predicted=` 对账。
-    _controller.predictedGrid = '${geometry.columns}x${geometry.rows}';
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _clampTerminalScroll();
-    });
-    _requestRebuild();
   }
 
   /// @brief 请求重建（在构建期调用时是空操作：这一帧本来就会 build）。
@@ -491,13 +491,38 @@ class _TerminalPageState extends State<TerminalPage> {
         'geom=${geometry.columns}x${geometry.rows} '
         'ime=${geometry.imeHeight.toStringAsFixed(1)} '
         'kbd=${geometry.keyBarHeight.toStringAsFixed(0)} '
-        'applied=$_layoutApplied '
+        'applied=${_grid.appliedCount} '
         'gridResize=${TerminalGridResize.appliedCount} '
         'wc=${_controller.windowChanges}';
     if (line != _lastLayoutLog) {
       _lastLayoutLog = line;
       reflowLog(line);
       reflowLog(geometry.describeKeyBar());
+    }
+  }
+
+  /// @brief 键位条**真实**位置（`REFLOW keybarReal ...`）：从渲染树量，不是算。
+  ///
+  /// 盒子现在由 `Scaffold(resizeToAvoidBottomInset: true)` + `Column` 摆放，
+  /// 所以真正的证据是"量出来的 rect"：键盘动画期间它逐帧上移，动画结束后
+  /// `bottom` 必须等于 `屏幕高 − 键盘终值高度`（= 键盘顶端），即 `above=true`。
+  void _diagKeyBarReal() {
+    if (!kReflowDiag || !mounted) return;
+    final object = _keyBarKey.currentContext?.findRenderObject();
+    if (object is! RenderBox || !object.hasSize) return;
+    final topLeft = object.localToGlobal(Offset.zero);
+    final bottom = topLeft.dy + object.size.height;
+    final screenH = _screenSize.height;
+    final imeTop = screenH - _ime.height;
+    final line = 'keybarReal dy=${topLeft.dy.toStringAsFixed(1)} '
+        'h=${object.size.height.toStringAsFixed(1)} '
+        'bottom=${bottom.toStringAsFixed(1)} '
+        'screenH=${screenH.toStringAsFixed(1)} '
+        'imeTop=${imeTop.toStringAsFixed(1)} '
+        'above=${bottom <= imeTop + 0.5}';
+    if (line != _lastKeyBarLog) {
+      _lastKeyBarLog = line;
+      reflowLog(line);
     }
   }
 
@@ -665,22 +690,15 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `lines.length - viewHeight`。
   CellOffset? _cellAt(Offset local) {
     final geometry = _geometry;
-    if (geometry == null) return null;
-    final size = geometry.terminalArea.size;
+    final cell = _cellSizePx;
+    if (geometry == null || cell.width <= 0 || cell.height <= 0) return null;
     final terminal = _controller.terminal;
     final buffer = terminal.buffer;
     if (terminal.viewWidth <= 0 || terminal.viewHeight <= 0) return null;
     final lineCount = buffer.lines.length;
     if (lineCount <= 0) return null;
-    final margin = _terminalMargin;
-    final cell = _cellSizePx;
-    final cellWidth = cell.width > 0
-        ? cell.width
-        : (size.width - margin * 2) / terminal.viewWidth;
-    final cellHeight = cell.height > 0
-        ? cell.height
-        : (size.height - margin * 2) / terminal.viewHeight;
-    if (cellWidth <= 0 || cellHeight <= 0) return null;
+    final cellWidth = cell.width;
+    final cellHeight = cell.height;
     final firstVisible =
         lineCount > terminal.viewHeight ? lineCount - terminal.viewHeight : 0;
     final column =
@@ -1190,9 +1208,9 @@ class _TerminalPageState extends State<TerminalPage> {
   /// @brief 构建终端页：透明 AppBar + 终端主体 + 键位条 + 选择提示条 + 教程层。
   @override
   Widget build(BuildContext context) {
-    // 唯一的几何来源：键位条 / 终端 / 选择提示条的位置全部由它决定，
-    // 不再由 Column + `MediaQuery.viewInsets` 隐式推导（那会跟着键盘动画每帧变）。
-    final geometry = _geometry;
+    // 键位条的位置/高度由 `TerminalBodyLayout`（Scaffold + Column）决定，
+    // 这里只需要知道它该在哪一侧、当前是否显示。
+    final position = SettingsController.instance.terminalKeyboardPosition;
 
     return PopScope(
       canPop: false,
@@ -1237,63 +1255,35 @@ class _TerminalPageState extends State<TerminalPage> {
           // 上下文菜单提供。此前这里挂了一个 36×48dp（尺寸对齐原版动作按钮
           // `[985,138][1080,264]`）的溢出按钮当可达性兜底，第 31 轮删除。
         ),
-        // **v2：Scaffold 不再跟着 `viewInsets` 收放 body。**
-        // 键盘让出的高度由几何自己算（`geometry.terminalArea` / `keyBarRect`），
-        // 用的是键盘**终值**，所以动画期间几何恒定、一次动作只 resize 一次。
-        resizeToAvoidBottomInset: false,
-        body: geometry == null
-            ? const SizedBox.shrink()
-            : Stack(
-                clipBehavior: Clip.hardEdge,
-                children: [
-                  // 键位条在终端**上方**（`terminal:keyboard_position == 0`）。
-                  if (geometry.keyBarAbove)
-                    Positioned.fromRect(
-                      rect: geometry.keyBarRect,
-                      child: _buildKeyRow(),
-                    ),
-                  // 终端主体：位置/高度由几何给出，键盘让位已经算进去了。
-                  Positioned.fromRect(
-                    rect: geometry.terminalArea,
-                    child: _buildBody(),
-                  ),
-                  // 键位条在终端**下方**：底端正好压在键盘顶端上（`above=true`）。
-                  if (geometry.keyBarHeight > 0 && !geometry.keyBarAbove)
-                    Positioned.fromRect(
-                      rect: geometry.keyBarRect,
-                      child: _buildKeyRow(),
-                    ),
-                  // 连接中：整块不透明画面盖住键位条与终端（原版那一屏没有键位条）。
-                  // 键位条的位置照样占着（几何里算进去了），这样"连上那一刻"
-                  // 不会因为多出 70dp 而改一次网格。
-                  if (_connectingNow)
-                    Positioned.fill(
-                      child: _ConnectingView(
-                        message: _controller.progress,
-                        log: _controller.connectLog,
-                        host: widget.connection.address.isEmpty
-                            ? widget.connection.nickname
-                            : widget.connection.nickname.isNotEmpty
-                                ? widget.connection.nickname
-                                : widget.connection.address,
-                      ),
-                    ),
-                  // 选择提示条贴在键盘顶端（没有键盘时就是屏幕最下方）。
-                  if (_selectingStart || _selectingEnd)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: geometry.screen.height - geometry.imeTop,
-                      child: _buildSelectionBanner(),
-                    ),
-                  // 教程层盖在最上面（原版把它 addView 到根布局并 bringChildToFront，
-                  // 所以连键盘条一起盖住）；`tutorial_terminal.xml` 里整层 alpha=0.7。
-                  if (_showTutorial)
-                    Positioned.fill(
-                      child: _TerminalTutorial(onDismiss: _dismissTutorial),
-                    ),
-                ],
+        // **键盘让位交给 Scaffold**：body 跟着逐帧实测的 insets 收放（动画平滑，
+        // 键位条永远贴着 body 底边，不会留空）。网格**不**跟着盒子走：
+        // `_syncGeometry` 只用键盘终值算 cols/rows，所以动画期间不会 resize。
+        resizeToAvoidBottomInset: true,
+        body: Stack(
+          children: [
+            TerminalBodyLayout(
+              topInset: MediaQuery.paddingOf(context).top,
+              // 键位条高度固定 70dp；连接中/收起时传 null（盒子跟着少一行，
+              // 但网格仍按"有键位条"算，所以连上那一刻不会改网格）。
+              keyBar: _connectingNow || !_popupKeyboardVisible || position == 2
+                  ? null
+                  : KeyedSubtree(key: _keyBarKey, child: _buildKeyRow()),
+              keyBarAbove: position == 0,
+              // 内容按终值高度钉住：盒子跟着动画走，内容不跟着滚动。
+              terminalHeight: _geometry?.terminalArea.height,
+              terminal: _buildBody(),
+              overlay: (_selectingStart || _selectingEnd)
+                  ? _buildSelectionBanner()
+                  : null,
+            ),
+            // 教程层盖在最上面（原版把它 addView 到根布局并 bringChildToFront，
+            // 所以连键位条一起盖住）；`tutorial_terminal.xml` 里整层 alpha=0.7。
+            if (_showTutorial)
+              Positioned.fill(
+                child: _TerminalTutorial(onDismiss: _dismissTutorial),
               ),
+          ],
+        ),
       ),
     );
   }
@@ -1472,11 +1462,10 @@ class _TerminalPageState extends State<TerminalPage> {
         !_selectingEnd &&
         _controller.terminal.mouseMode != MouseMode.none &&
         event.delta.dy != 0) {
-      final size = _geometry?.terminalArea.size;
+      final cell = _cellSizePx;
       final terminal = _controller.terminal;
-      if (size != null && terminal.viewHeight > 0) {
-        final cellHeight =
-            (size.height - _terminalMargin * 2) / terminal.viewHeight;
+      if (cell.height > 0 && terminal.viewHeight > 0) {
+        final cellHeight = cell.height;
         if (cellHeight > 0) {
           _wheelRemainder += event.delta.dy;
           final lines = (-_wheelRemainder / cellHeight).truncate();
@@ -1486,7 +1475,7 @@ class _TerminalPageState extends State<TerminalPage> {
             // 换算的，同为可视行；这里不复用 `_cellAt`，因为那个返回的是回滚缓冲里的
             // 绝对行号，而鼠标模式下本就不滚回滚缓冲，屏幕行才是远端要的坐标。
             final margin = _terminalMargin;
-            final cellWidth = (size.width - margin * 2) / terminal.viewWidth;
+            final cellWidth = cell.width;
             final column = cellWidth > 0
                 ? ((event.localPosition.dx - margin) / cellWidth)
                         .floor()
@@ -1628,7 +1617,25 @@ class _TerminalPageState extends State<TerminalPage> {
         // （原版连接中只有黑底 + 柠檬 + 文案，没有键位条），这里只负责让终端
         // 先完成布局 —— 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，
         // 前面那条"先布局再收第一个字节"的约束就白写了。
-        return Opacity(opacity: 0, child: _buildTerminal());
+        return Stack(
+          children: [
+            Positioned.fill(child: Opacity(opacity: 0, child: _buildTerminal())),
+            // 连接中整块不透明画面（原版这一屏只有黑底 + 柠檬 + 文案 + 横幅）：
+            // 键位条此时由 `TerminalBodyLayout` 的 `keyBar: null` 摘掉，
+            // 所以这一层正好铺满 body。
+            Positioned.fill(
+              child: _ConnectingView(
+                message: _controller.progress,
+                log: _controller.connectLog,
+                host: widget.connection.address.isEmpty
+                    ? widget.connection.nickname
+                    : widget.connection.nickname.isNotEmpty
+                        ? widget.connection.nickname
+                        : widget.connection.address,
+              ),
+            ),
+          ],
+        );
       case TerminalSessionState.failed:
         return _FailureView(
           failure: _controller.failure,

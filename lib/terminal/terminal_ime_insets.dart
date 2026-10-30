@@ -87,6 +87,11 @@ class TerminalImeInsets {
   /// 这样建 shell 时用的 `cols/rows` 与首帧真实布局**本来就一致**：启动阶段
   /// 0 个 `window-change`，而不是"先按无键盘建、弹键盘时再改一次"。
   /// 没有缓存时什么都不做（只能等真实 insets）。
+  ///
+  /// 用途**仅限**网格终值（`cols/rows`、PTY 尺寸）；键位条与终端区的盒子由
+  /// `Scaffold(resizeToAvoidBottomInset: true)` 按逐帧实测 insets 摆放，与预测无关。
+  /// 首帧 `viewInsets == 0` 时**不要**撤掉预测（键盘还没弹而已），落空由
+  /// [cancelPrediction] 负责。
   void predict({required bool landscape}) {
     _landscape = landscape;
     final cached = readCached(landscape: landscape);
@@ -145,11 +150,10 @@ class TerminalImeInsets {
         if (_height != 0) _height = 0;
         return _height;
       }
-      // 键盘没弹（或已经收起）：清掉预测占位。
-      if (_predicted) {
-        _predicted = false;
-        if (_height != 0) _height = 0;
-      }
+      // 键盘还没弹：**保留预测占位**，不要在这里清成 0。
+      // 进终端的第一帧 insets 一定是 0（键盘本来就没弹）；若在这里撤掉预测，
+      // 启动就会"先按无键盘建 shell、弹键盘时再改一次"，正好多一个 window-change。
+      // 预测真落空由 `cancelPrediction()`（页面 2.5s 兜底）负责。
       return _height;
     }
 
