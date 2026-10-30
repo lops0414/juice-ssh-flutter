@@ -1,0 +1,106 @@
+# 折行基准：真实 Ubuntu MOTD（回归尺子）
+
+> 用途：转屏 / reflow / 单元格宽度 / CJK 双宽的**唯一折行基准**。
+> 禁止再用"205 字符假长行"之类的合成文本当主要证据（用户已否定）。
+> 基准来源：同一台主机（`pi@opi`，Ubuntu 24.04.5 LTS，aarch64）的两次真实登录。
+
+## 1. 基准截图
+
+| 文件 | 来源 | 作用 |
+|---|---|---|
+| [portrait-phone-1080.jpg](assets/wrap-baseline/portrait-phone-1080.jpg) | 安卓复刻版竖屏（1080×2376，约 50~51 列） | **折行点基准**：窄屏怎么折 |
+| [desktop-wide-ssh.png](assets/wrap-baseline/desktop-wide-ssh.png) | Windows PowerShell `ssh pi@opi.local` 宽屏 | **原文基准**：宽屏不折行时的逐行原文 |
+
+## 2. 原文（逐字节，fixture 必须原样输出）
+
+```
+Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 6.1.0-1027-rockchip aarch64)
+
+ * Documentation:  https://help.ubuntu.com
+ * Management:     https://landscape.canonical.com
+ * Support:        https://ubuntu.com/pro
+
+扩展安全维护（ESM）Applications 未启用。
+
+2 更新可以立即应用。
+要查看这些附加更新，请运行：apt list --upgradable
+
+39 个额外的安全更新可以通过 ESM Apps 来获取安装。
+可通过以下途径了解如何启用 ESM Apps: 在 https://ubuntu.com/esm
+
+New release '26.04.1 LTS' available.
+Run 'do-release-upgrade' to upgrade to it.
+
+Last login: Fri Oct 30 22:53:00 2026 from 192.168.3.55
+
+~ > 
+```
+
+**容易写错的细节（必须照抄）**：
+- ` * Documentation:` 后 **2 个空格**；` * Management:` 后 **5 个空格**；` * Support:` 后 **8 个空格**（三者 URL 对齐同一列）。
+- 中文用**全角**标点：`（ESM）`、`，`、`：`、`。`
+- `ESM Apps: 在 https://ubuntu.com/esm` —— 冒号**半角**，后面 **1 个空格**。
+- 行间空行必须保留；`~ > ` 结尾有 1 个尾随空格。
+- `2 更新可以立即应用。` 就是原文（**不是**"有 2 个…"，此前误判已撤回）。
+
+## 3. 折行基准（手机竖屏，约 50~51 列）
+
+| 原文 | 竖屏折行结果 |
+|---|---|
+| `…(GNU/Linux 6.1.0-1027-rockchip aarch64)` | `…6.1.0-1027` ／ `-rockchip aarch64)` |
+| `…ESM Apps: 在 https://ubuntu.com/esm` | `…https://ubu` ／ `ntu.com/esm` |
+| `Last login: … from 192.168.3.55` | `…from 192.168.3` ／ `.55` |
+
+竖屏完整渲染（基准，逐行）：
+
+```
+Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 6.1.0-1027
+-rockchip aarch64)
+
+ * Documentation:  https://help.ubuntu.com
+ * Management:     https://landscape.canonical.com
+ * Support:        https://ubuntu.com/pro
+
+扩展安全维护（ESM）Applications 未启用。
+
+2 更新可以立即应用。
+要查看这些附加更新，请运行：apt list --upgradable
+
+39 个额外的安全更新可以通过 ESM Apps 来获取安装。
+可通过以下途径了解如何启用 ESM Apps: 在 https://ubu
+ntu.com/esm
+
+New release '26.04.1 LTS' available.
+Run 'do-release-upgrade' to upgrade to it.
+
+Last login: Fri Oct 30 22:45:51 2026 from 192.168.3
+.55
+~ > 
+```
+
+## 4. 尚未定论的矛盾（必须先量清楚）
+
+按 ASCII 行推列数 → **50**（`…6.1.0-1027` 正好 50 字符，下一字符 `-` 没能容下）；
+按中文行推列数 → **51**（`可通过以下途径了解如何启用 ESM Apps: 在 https://ubu` = 26+1+3+1+5+1+2+1+11 = 51 格）。
+
+两者对不上，只可能是：**列数算错**、或 **CJK 宽度不是 2 格**。处置顺序：
+1. 打印实际 `cols`、`cellWidth`、一个汉字的实测像素宽度；
+2. 用本基准的三处折行点比对；
+3. 定位到列数还是 CJK 宽度后修掉，再谈 reflow。
+
+## 5. 怎么用（回归步骤）
+
+1. 夹具：`python tools/_sshd.py 2222 --motd`（`juice`/`juice`），**原样输出第 2 节文本**，不自动折行；
+2. 竖屏打印完整 MOTD → 记录 `cols`、`chars`、`nowrapHash`、截图；
+3. 与第 3 节折行点**逐条比对**（这是"1:1"的判据）；
+4. 竖→横：`chars`、`nowrapHash` 不变；每条长行**填满右边缘**（不是右侧留白）；CJK 不错位；
+5. 横→竖：`nowrapHash` 仍不变，截图与第 2 步逐字符一致；
+6. 全程同一次运行，给 `WC 计数 / grid / pty / chars / nowrapHash` 表；
+7. 夹具侧**不得**出现 `cols<20 || rows<5` 的 `WINDOW-CHANGE`。
+
+## 6. 结论口径
+
+- `nowrapHash`（去掉换行符后的字符序列哈希）必须前后相等 → 证明零丢失；
+- 折行点必须与第 3 节一致 → 证明列数/字符宽度正确；
+- 横屏长行贴右边缘 → 证明 reflow 真的按新宽度重排了。
+三条同时满足才算"reflow 通过"。
