@@ -682,9 +682,13 @@ class TerminalSessionController extends ChangeNotifier {
     }
 
     _windowChanges++;
+    // 日志格式刻意把"新网格"与"PTY 前后值"分开：`grid=87x77` 是**新尺寸**，
+    // `pty: 87x45 => 87x77` 才是 PTY 从旧到新。此前写成 `pty=87x45 -> 87x77`
+    // 容易被读成 `grid != pty`（而实际发完两者必然相等）。
     ReflowDiag.log(
       'window-change #$_windowChanges grid=${width}x$height '
-      'pty=${previousCols}x$previousRows -> ${width}x$height',
+      'pty: ${previousCols}x$previousRows => ${width}x$height '
+      'grid==pty=${width == _columns && height == _rows}',
     );
     session.resize(width, height,
         pixelWidth: pixelWidth, pixelHeight: pixelHeight);

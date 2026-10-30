@@ -1107,6 +1107,16 @@ class _TerminalPageState extends State<TerminalPage> {
       keyboardExpected: keyboardExpected,
     );
     final visualShift = ImeGeometry.visualShift(rawIme);
+
+    // 键位条让位：横屏 + 键盘时"整屏高 − 状态栏 − 键盘终值"只剩 125dp 左右，
+    // 再压掉 70dp 的两行键位条，终端只剩 **5 行** —— 那既是用户看不清的尺寸，
+    // 也会让 `rows < 8` 的网格被判成退化尺寸，导致 grid 与 pty 脱节。
+    // 口径：可用高度放不下「键位条 70dp + 至少 12 行（约 126dp）」时键位条主动隐藏；
+    // 用户点终端仍按原语义切换 `_popupKeyboardVisible`（意图不丢，只是暂时让位）。
+    const double keyRowReserve = 196;
+    final bool keyRowFits =
+        media.size.height - topInset - imeTarget >= keyRowReserve;
+    final bool keyRowVisible = _popupKeyboardVisible && keyRowFits;
     // 键盘动画还没结算（首次使用、没有缓存高度时）就再排一帧读 insets。
     // 只在"无缓存/缓存失配"的这一次键盘弹出期间发生，结算完立刻停。
     if (ImeGeometry.needsFollowUp) _scheduleImeFollowUp();
@@ -1191,7 +1201,7 @@ class _TerminalPageState extends State<TerminalPage> {
                       // 行列数；若连接中少 70dp 键位条、连上后再出现，终端高度会变
                       // 一次 → 一个额外的 window-change → 用户看到第二个提示符。
                       // 连接画面是整屏不透明的，这条占位看不见。
-                      if (position == 0 && _popupKeyboardVisible)
+                      if (position == 0 && keyRowVisible)
                         // 键位条放到终端上方时会被状态栏盖掉上半截 —— 用**真正的**
                         // 状态栏高度（`topInset`）让位。
                         Padding(
@@ -1203,14 +1213,14 @@ class _TerminalPageState extends State<TerminalPage> {
                           // 键位条在上方时它自己已经让出了状态栏高度；终端这里再让
                           // 一次就会多出一条空隙（用户报过"黑客键盘底端多出来一截"）。
                           padding: EdgeInsets.only(
-                            top: (position == 0 && _popupKeyboardVisible)
+                            top: (position == 0 && keyRowVisible)
                                 ? 0
                                 : topInset,
                           ),
                           child: _buildBody(),
                         ),
                       ),
-                      if (position == 1 && _popupKeyboardVisible) _buildKeyRow(),
+                      if (position == 1 && keyRowVisible) _buildKeyRow(),
                       // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
                       if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
                     ],

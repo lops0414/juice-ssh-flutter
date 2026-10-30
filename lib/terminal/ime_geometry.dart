@@ -123,13 +123,14 @@ class ImeGeometry {
       // 用户看到的是"键盘闪一下 + 多一个提示符"。
       //
       // 判据：方向变了、且上一帧键盘是显示着的 → 保持键盘显示态，几何用
-      // 新方向的缓存（没有缓存就沿用旧值），等 insets 回来再结算。
+      // 新方向的缓存。**新方向没有缓存时用 0（满屏），绝不沿用旧方向的值**：
+      // 竖屏 312.4 放到横屏里（411.4dp 高）会把终端压成 4 行 —— 那是退化网格。
       if (landscape != _activeLandscape && _positive) {
         _activeLandscape = landscape;
-        _active = cachedValue > 0 ? cachedValue : _active;
+        _active = cachedValue;
         _lastRaw = raw;
         _corrections = 0;
-        needsFollowUp = true;
+        needsFollowUp = cachedValue <= 0;
         ReflowDiag.log(
           'ime[rotate] cached=${cachedValue.toStringAsFixed(1)} '
           'hold=${_active.toStringAsFixed(1)}',
