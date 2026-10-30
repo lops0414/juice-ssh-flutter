@@ -44,6 +44,44 @@ BANNER = (
     '\a'
 )
 
+# 真实 Ubuntu 24.04.5 LTS 的登录 MOTD（`pi@opi`，中文 locale）。
+#
+# **逐字节照抄**用户提供的原文：行内空格数量（` * Management:` 后 5 个、
+# ` * Support:` 后 8 个）、全角括号与标点（`（ESM）`、`，`、`：`、`。`）、
+# `ESM Apps: ` 后面那个半角冒号 + 空格，一个都不能改 —— 折行位置是"列数 /
+# 单元格宽度 / CJK 双宽"三件事的联合判据，改一个空格就失去比对意义。
+#
+# 真机竖屏（约 51 列）的折行点：
+#   `…(GNU/Linux 6.1.0-1027` / `-rockchip aarch64)`
+#   `可通过以下途径了解如何启用 ESM Apps: 在 https://ubu` / `ntu.com/esm`
+#   `Last login: … from 192.168.3` / `.55`
+MOTD = (
+    'Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 6.1.0-1027-rockchip aarch64)\r\n'
+    '\r\n'
+    ' * Documentation:  https://help.ubuntu.com\r\n'
+    ' * Management:     https://landscape.canonical.com\r\n'
+    ' * Support:        https://ubuntu.com/pro\r\n'
+    '\r\n'
+    '扩展安全维护（ESM）Applications 未启用。\r\n'
+    '\r\n'
+    '2 更新可以立即应用。\r\n'
+    '要查看这些附加更新，请运行：apt list --upgradable\r\n'
+    '\r\n'
+    '39 个额外的安全更新可以通过 ESM Apps 来获取安装。\r\n'
+    '可通过以下途径了解如何启用 ESM Apps: 在 https://ubuntu.com/esm\r\n'
+    '\r\n'
+    "New release '26.04.1 LTS' available.\r\n"
+    "Run 'do-release-upgrade' to upgrade to it.\r\n"
+    '\r\n'
+    'Last login: Fri Oct 30 22:53:00 2026 from 192.168.3.55\r\n'
+    '\r\n'
+    '~ > '
+)
+
+# `--motd`：用真实 MOTD 替换 ANSI 样本（验收用的正式语料）。
+if '--motd' in sys.argv:
+    BANNER = '\x1b[2J\x1b[H' + MOTD
+
 # 第 348 轮：给"普通模式下能否滑屏滚动"的回归验证加 `--many-lines`。
 # 没有历史时 `maxScrollExtent` 是 0，拖动什么都测不出来，所以让服务端在样本后面
 # 直接多吐 60 行，制造确定的可滚历史。

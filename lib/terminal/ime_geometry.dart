@@ -56,6 +56,9 @@ class ImeGeometry {
   ///   空白（用户报的"键位条下面有空条"，实测高度 237.3dp）。
   static bool _seenPositive = false;
 
+  /// @brief 连续多少帧原始 insets 保持不变（结算判据，≥3 才允许补偿）。
+  static int _stableFrames = 0;
+
   /// @brief 本次"键盘显示"阶段已经补偿过几次（上限 1）。
   static int _corrections = 0;
 
@@ -139,6 +142,7 @@ class ImeGeometry {
         _active = cachedValue;
         _lastRaw = raw;
         _corrections = 0;
+        _stableFrames = 0;
         needsFollowUp = cachedValue <= 0;
         ReflowDiag.log(
           'ime[rotate] cached=${cachedValue.toStringAsFixed(1)} '
@@ -154,6 +158,7 @@ class ImeGeometry {
         _lastRaw = raw;
         _positive = false;
         _corrections = 0;
+        _stableFrames = 0;
         ReflowDiag.log(
           'ime[hidden] cached=${cachedValue.toStringAsFixed(1)} '
           'predicted=${predicted.toStringAsFixed(1)}',
@@ -176,6 +181,7 @@ class ImeGeometry {
       _active = cachedValue;
       _lastRaw = raw;
       _corrections = 0;
+      _stableFrames = 0;
       needsFollowUp = true;
       ReflowDiag.log(
         'ime[rise] raw=${raw.toStringAsFixed(1)} '
@@ -185,22 +191,28 @@ class ImeGeometry {
       return _active;
     }
 
-    // 动画已停（相邻两帧相同）才结算：中间帧一律不参与几何。
+    // 动画已停才结算：中间帧一律不参与几何。
+    //
+    // 判据是**连续 3 帧取值相同**，不是"相邻两帧相同"。原因：Hacker's Keyboard
+    // 收起前会先过冲到 336.4dp 并停留 2 帧（真实终值是 312.4dp），两帧判据会把
+    // 这个过冲当成终值补偿一次 —— 实测于是多出一个 `window-change grid=87x43`
+    // （45-2 行），还把 336.4 写进了持久化缓存。三帧判据能滤掉这种瞬时过冲。
     final stable = (raw - _lastRaw).abs() < stableEpsilon;
-    if (stable &&
+    _stableFrames = stable ? _stableFrames + 1 : 0;
+    if (_stableFrames >= 3 &&
         _corrections == 0 &&
         (raw - _active).abs() > _correctionTolerance) {
       // 缓存缺失，或缓存与真实高度不符：这里是**唯一**允许补一次的地方。
       ReflowDiag.log(
         'ime[settle] raw=${raw.toStringAsFixed(1)} '
-        'target=${_active.toStringAsFixed(1)} -> correct',
+        'target=${_active.toStringAsFixed(1)} frames=$_stableFrames -> correct',
       );
       _active = raw;
       _corrections = 1;
       _writeX10(landscape, raw);
       needsFollowUp = false;
     } else {
-      needsFollowUp = _corrections == 0 && !stable;
+      needsFollowUp = _corrections == 0 && _stableFrames < 3;
     }
     _lastRaw = raw;
     return _active;
@@ -224,6 +236,7 @@ class ImeGeometry {
     _positive = false;
     _seenPositive = false;
     _corrections = 0;
+    _stableFrames = 0;
     needsFollowUp = false;
   }
 }
