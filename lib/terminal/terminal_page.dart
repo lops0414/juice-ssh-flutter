@@ -1657,10 +1657,16 @@ class _TerminalPageState extends State<TerminalPage> {
                 );
                 final extraX = size.width - fit.width;
                 final extraY = size.height - fit.height;
+                // 横向余量**左右各一半**，不要全给右边：全给右边时网格从 x=0
+                // 起画，字形最左的墨水就压在屏幕第 0 列上，肉眼看起来像被切掉
+                // 了半个字（`W`、`2`、`L` 这类贴左的字形尤其明显）。
+                // 平分之后左边界留出 extraX/2（本机 density 720 下是 3px），
+                // 列数不变、折行点不变。
+                final double padX = extraX > 0 ? extraX / 2.0 : 0.0;
                 _terminalViewPadding = EdgeInsets.fromLTRB(
+                  margin + padX,
                   margin.toDouble(),
-                  margin.toDouble(),
-                  margin + (extraX > 0 ? extraX : 0),
+                  margin + padX,
                   margin + (extraY > 0 ? extraY : 0),
                 );
                 _cellSizePx = cell;
