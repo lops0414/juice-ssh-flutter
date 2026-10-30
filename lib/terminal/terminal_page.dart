@@ -228,6 +228,9 @@ class _TerminalPageState extends State<TerminalPage> {
     super.initState();
     // 验收 1 的时间基准：进终端页这一刻归零，于是日志里的 `+NNNms`
     // 就是"点连接 → 出现提示符"的口径（`shell opened +NNNms`）。
+    // 每次进终端页都重置键盘几何状态：`_seenPositive` 若从上一次会话残留下来，
+    // 启动时就**不再预测**缓存高度，键盘弹出会多一次 resize（多一个提示符）。
+    ImeGeometry.reset();
     ReflowDiag.reset();
     ReflowDiag.mark('page init');
     _showTutorial = !SettingsController.instance.terminalTutorialSeen;

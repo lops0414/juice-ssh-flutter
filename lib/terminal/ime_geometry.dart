@@ -47,6 +47,15 @@ class ImeGeometry {
   /// @brief 上一帧 insets 是否为正（用于识别 `0 → 正` 跃迁）。
   static bool _positive = false;
 
+  /// @brief 本次会话是否**曾经**见过正 insets（= 键盘真的出现过）。
+  ///
+  /// 用来区分两件长得一样的事：
+  /// * 启动第一帧 `insets == 0`、但从没见键盘 → 应当**预测**缓存值；
+  /// * 键盘显示中用户按返回键/手势收起 → `insets == 0` 且见过键盘 → 应当
+  ///   把几何**清零**。少这个标志时，第二种情况会继续预留一整块键盘高度的
+  ///   空白（用户报的"键位条下面有空条"，实测高度 237.3dp）。
+  static bool _seenPositive = false;
+
   /// @brief 本次"键盘显示"阶段已经补偿过几次（上限 1）。
   static int _corrections = 0;
 
@@ -137,7 +146,8 @@ class ImeGeometry {
         );
         return _active;
       }
-      final predicted = keyboardExpected ? cachedValue : 0.0;
+      final predicted =
+          (keyboardExpected && !_seenPositive) ? cachedValue : 0.0;
       if (predicted != _active || landscape != _activeLandscape) {
         _active = predicted;
         _activeLandscape = landscape;
@@ -152,6 +162,9 @@ class ImeGeometry {
       needsFollowUp = false;
       return _active;
     }
+
+    // 到这里说明这一帧的 insets 确实是正的：从此 insets 归零一律按"键盘收起"处理。
+    _seenPositive = true;
 
     // 0 → 正跃迁，或方向变了：**第一帧就跳到终值**。
     if (!_positive || landscape != _activeLandscape) {
@@ -209,6 +222,8 @@ class ImeGeometry {
     _activeLandscape = false;
     _lastRaw = 0;
     _positive = false;
+    _seenPositive = false;
     _corrections = 0;
+    needsFollowUp = false;
   }
 }
