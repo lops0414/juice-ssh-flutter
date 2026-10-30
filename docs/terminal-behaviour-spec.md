@@ -1,5 +1,10 @@
 # JuiceSSH 3.2.2 - Terminal (session) screen behaviour specification
 
+> **键盘/尺寸行为的根因调查（原版为什么不重复画提示符、Flutter 为什么会）：**
+> 见 [original-juicessh-terminal-findings.md](original-juicessh-terminal-findings.md)。
+> 一句话：原版 `targetSdk=29` 拿到的是 legacy insets（键盘高度一次到位），而 Flutter 会把
+> insets 逐帧插值给 Dart 层 —— 所以我们只能**只取终值，永不处理中间帧**。
+
 Source of every claim: the apktool 3.0.3 decode of `com.sonelli.juicessh` 3.2.2 (versionCode 96)
 located at `D:\dev\_apk\juicessh`. Paths below are relative to that directory. Line numbers are
 1-based positions in the decoded `.smali` / `.xml` files.

@@ -1,0 +1,94 @@
+# 项目状态卡（当前真相，一句话读完整）
+
+> 本文件是**活的状态**，比交接文档更短更新。任何 agent/人接手先读这里，再读
+> [handoff-terminal-v4.md](handoff-terminal-v4.md)（计划）与 [AGENTS.md](../AGENTS.md)（硬规则）。
+> 最后更新：`main` @ 本次提交。
+
+---
+
+## 1. 仓库/分支（照抄即可）
+
+| 位置 | 值 |
+|---|---|
+| 主仓 | `D:\contribute\juice-ssh-flutter`，分支 `main` @ `0e62269` |
+| 代码工作树 | `D:\dev\wt-rotate`，分支 `fix/terminal-v2` @ **`df7281e`**（用户指定回退版），**工作区干净** |
+| 归档分支（禁止捡回/合并） | `save/terminal-v2-cc26537`（v2/v3 全量实验）、`fix/rotate-reflow`（`93a5b27`，早期被否的并窗方案） |
+| 基线含义 | `bfaa3e9` = 老终端 `df7281e` + `AGENTS.md`；**这就是本轮重做的起点** |
+
+## 2. 设备状态
+
+| 设备 | 当前安装 | 说明 |
+|---|---|---|
+| 真机 `d36b8b5d`（OnePlus 12，Android 15） | build **3148**（= `df7281e`，本轮"修前"对照基线） | 用户手动测试用；终端页 `screencap` **全黑** |
+| 模拟器 `emulator-5554` | build **3134**（旧实验版） | 终端页**可截图**，视觉验证用它 |
+| PC 夹具 | `python tools/_sshd.py 2222 --many-lines`（`pid 39720`，`juice`/`juice`） | 打印 `>>> WINDOW-CHANGE #N`，是"SIGWINCH 次数"的客观标尺；模拟器走 `10.0.2.2:2222` |
+
+下次构建用 **3149+**（真机当前 3148）。
+
+## 3. 今天定下的决策（不要再动摇）
+
+1. **禁用 subagent**：用户明确"越修越烂"，此后由主 agent 亲自改。
+2. **键位条不许单独悬浮 overlay**，必须与终端**合并成同一个盒子**（`Column[终端 Expanded, 键位条 70dp]`）。
+3. **几何只用终值**：键盘高度按 0.1dp 持久化（横竖屏分开），只在 `0 ↔ 正` 的跃迁时生效；
+   动画中间帧**一律不碰几何** → 一次动作 1 次 resize / 1 个 window-change。
+4. **屏幕高度只能有一个来源**（Flutter 窗口尺寸）；原生 `onConfigurationChanged` 只当"调整完成"信号，不回传宽高。
+5. **加载/失败/对话框层必须整屏覆盖**（`Positioned.fill`，四边无缝），层序：终端 → 键位条（同盒）→ 覆盖层。
+6. **不取峰值**：键盘高度取稳定值（实测 312.4dp），峰值（336.0dp）会导致"键位条下面空一条"。
+7. 已废弃的加载页宽度 336→312.4 之类旧常量一律清掉。
+
+## 4. 已确认根因（反编译实证，勿重复调研）
+
+- 原版 `TerminalEmulatorActivity`：`adjustResize` + **`targetSdk=29`** → Android 给 legacy insets（键盘一次到位）；
+  `TerminalView.onSizeChanged → updateSize → PTY resize`，**无任何防抖**。
+- Flutter 即使 `targetSdk=29` 也把 insets **逐帧插值**（实测 `14.5 → 144.8 → … → 336.0 → 312.4`）→ 几何必须只用终值。
+- 基线病灶：`Scaffold` 默认 `resizeToAvoidBottomInset: true` → body 逐帧变高变矮 → 每帧 resize → 提示符重画多次。
+- 细节与 smali 路径见 [original-juicessh-terminal-findings.md](original-juicessh-terminal-findings.md)。
+
+## 5. 用户五条验收（当前目标）
+
+1. 进终端：**提示符只出现一次**；启动体感不变慢。
+2. 弹键盘（点终端 / Hacker's Keyboard 键）：**不双弹**；键位条下面**没有空条**。
+3. 转屏往返：**内容不丢**；只多一个提示符；**历史内容必须按新宽度 reflow（横向填满）**。
+4. **键盘弹着转屏**（历史从未验证）。
+5. 退出：返回→确认→主界面 **≤50ms**。
+
+## 6. 待办（按顺序，含锚点）
+
+0. **实现转屏 reflow**（逻辑行合并→按新 cols 折行→光标按字符偏移映射；alt buffer 不重排；校验用 nowrapHash）。
+
+全部在 `lib/terminal/terminal_page.dart`（`bfaa3e9` 版，2070 行）：
+
+1. `Scaffold`（~1042 行）加 `resizeToAvoidBottomInset: false`；
+2. `body: Stack(...)`（~1079 行）外套 `LayoutBuilder → SizedBox(height: c.maxHeight - _imeFinal)`；
+3. 新增 `_imeFinal` 状态 + `terminal:ime_h_x10_{portrait,landscape}` 持久化（0.1dp 整数）；
+   只在 `0↔正` 跃迁时赋值，动画期间只记 `max` 供落盘；
+4. 加载层挪到 `Stack` 最外层 `Positioned.fill`；
+5. 退出路径核对：确认后**先 pop**，清理 `unawaited`；
+6. 打点：`REFLOW shell opened +NNNms …`、`layout grid/pty/applied`、`window-change #N`、
+   `kbdshow n=…`、`before/after chars + nowrapHash`；
+7. 构建 **3135+** → 装真机 + 模拟器 → 跑五条验收 → 提交（中文 message，不 push）。
+
+## 7. 五条验收的可数证据口径
+
+| 项 | 目标值 |
+|---|---|
+| 启动 | `windowChanges=0`；`shell opened` 不慢于基线（基线同条件 437~640ms，取同机 A/B 对比） |
+| 弹键盘 | `applied+1`、`windowChanges+1`、`kbdshow n=1`；键位条下沿 == 键盘上沿（截图取色） |
+| 收键盘 | `windowChanges+1` |
+| 转屏往返 | 各 `+1`、`grid==pty`、`chars` + `nowrapHash`（去换行哈希）相等 |
+| 键盘弹着转屏 | 同上，键盘不消失、键位条不错位 |
+| 退出 | `dismiss → home_frame ≤50ms` |
+
+## 8. 环境坑（血泪，已在 AGENTS.md 第 8 条）
+
+- **不要 `flutter clean`**；`GeneratedPluginRegistrant.java` 构建后删、不提交。
+- 真机终端页截图全黑（原版同样黑）→ 视觉验证走模拟器。
+- 模拟器 `input tap` 有 **~70px 向上偏移**；`input swipe x y x y 120` 更可靠。
+- 夹具一个端口只许一个进程；日志用 `*> .research\fixture.log` 再读文件。
+- 构建环境：`$env:JAVA_HOME='D:\dev\jdk17'; $env:ANDROID_HOME='D:\dev\android-sdk'; $env:Path="D:\dev\flutter\bin;D:\dev\jdk17\bin;$env:Path"`
+
+## 9. 已验证 vs 未验证
+
+- **已验证（模拟器，build 3129/3130，但代码已废弃）**：一次动作 1 个 WC、启动 0 WC、转屏往返 1 WC、
+  `chars` + `nowrapHash`（去换行哈希）相等、键位条 0.1dp 相等。**这些数据只作参考，代码已回退，v4 要做出来才算数。**
+- **未验证**：真机全部结论、键盘弹着转屏、平台层 `TextInput.show` 真实次数、v4 本身。
