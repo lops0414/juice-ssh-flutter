@@ -70,4 +70,13 @@
   它会出现在源码目录；每次构建后删掉或加进 `.gitignore`。残留会顶掉 Gradle 生成的注册类 → 同样白屏崩溃。
 - 独立 worktree 缺 `android/key.properties` 与 `android/app/juice-release.jks` 时会变成 debug 签名，
   覆盖安装会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；从主仓只读拷贝、不要提交。
-- 截图能力分设备：**真机（OnePlus 12）`adb screencap` 抓终端页是全黑**（原版同样黑），只能用另一台手机拍屏或靠日志；**模拟器可以正常截到终端内容**（2026-10-30 实测：键盘弹出状态下模拟器截图也正常）。视觉验证优先用模拟器。
+- 截图能力取决于**输入法**，不是设备：
+  - **用 ColorOS 安全键盘（`com.oplus.securitykeyboard`）时**，`adb screencap` 抓终端页**全黑**（约 26 KB）——
+    安全键盘窗口带 `FLAG_SECURE`，与被截应用无关（2026-10-31 实测 3172）。
+  - **用普通输入法（Sogou 等）时，真机终端页可正常截屏**，键盘弹起也一样
+    （2026-10-31 实测 3175：502,734 B，终端 + 键位条 + 键盘同框）。
+  - 判据：`dumpsys input_method | grep mCurId` 看当前输入法；`inputType=0x80091`
+    （含 `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`）时必被切安全键盘，见 `third_party/xterm/PATCH.md`。
+- **坐标空间陷阱**：`adb shell input tap` 用**物理像素**（1440×3168），而 `uiautomator dump` / `screencap`
+  输出是 **0.75×**（1080×2376）。换算 `物理 = dump × 4/3`。按 dump 坐标直接点会点错控件
+  （实测：点键位条 ⌨ 变成点终端，误判为“命中区与绘制区不一致”）。

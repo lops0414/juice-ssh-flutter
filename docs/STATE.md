@@ -310,3 +310,33 @@
 2. 每轮 `logcat -c` 再抓，避免 4096 行环形缓冲冲掉早期日志；
 3. 判据用 `intact=true` + `scrollBack=0` + `rows=0:` + `chars/nowrapHash` 不变；
    不要用 `cursorOk`（该字段判据写严了，正常终端光标就停在提示符那行）。
+
+---
+
+## 17. 键位条 ⌨ 开关输入法"混乱/弹两次"——根因（2026-10-31）
+
+用户报："点击 hacker keyboard 键盘图标，输入法键盘弹出/隐藏混乱，有时候弹出两次。"
+
+**根因在我们自己的实现**（不是事件穿透、不是动画不可打断）：
+
+1. `_showSoftKeyboard()` 里有 **两个** `TextInput.show()`：`requestFocus→80ms→unfocus→60ms→requestFocus→120ms→show`，
+   再 `600ms→requestFocus→80ms→show`。一次点击请求两次显示 → 表现为"偶尔弹两次"。
+2. 中间的 `unfocus()→requestFocus()` 让 IME 先收后弹，动画重启 → "闪/抖"。
+3. `_toggleSoftKeyboard()` 决策前 `await JuiceSystemUi.isImeVisible()`（平台通道，异步）→ 连点时读到**过期状态**，
+   而第一次的补 show 还在路上 → "刚收起来又弹出"。
+4. 80/60/120/600ms 全是猜时序，转屏/动画期间被打断就错乱。
+
+**修法（3177，commit `b81b9ef`）**：删掉 600ms 补 show 与毫秒延迟；`unfocus→refocus` 改为**两帧同步**
+（`endOfFrame` 推进，零毫秒）；toggle 只读同步记账、不再 await 平台通道；加 `_kbBusy` 重入保护；
+诊断行 `kbd toggle visible=a->b insets=.. shows=n hides=n`。
+
+**保留 unfocus/refocus 的原因（实测对照）**：只 `requestFocus()` 时焦点节点长期"已聚焦"→ 引擎不重新 attach →
+`mInputShown=true` 但 `mServedInputConnection=null`（键盘弹着、打不了字）。必须有一次真实焦点变化。
+
+## 18. adb 坐标空间陷阱（导致"键位条命中区不对"的误判）
+
+`adb shell input tap` 用**物理像素**（1440×3168），`uiautomator dump` / `screencap` 输出 **0.75×**（1080×2376）。
+`物理 = dump × 4/3`。按 dump 坐标点 ⌨ 会命中终端（误以为命中区与绘制区不一致）。
+
+实测（3177）：`input tap 1340 1540` → `kbd toggle visible=true->false … shows=3 hides=4`（命中）；
+`input tap 1005 1155` → `KEYBAR visible=true/false …`（命中终端）。
