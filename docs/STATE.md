@@ -363,3 +363,37 @@ kbd toggle visible=false->true  insets=0.0   shows=6 hides=7
 日志中 3 处"同一秒两条 toggle"经用户确认为**快速连点**（确实点了 10 次），不是单次点击双触发。
 
 结论：3177 的键盘 toggle 修复（删两次 show、去毫秒延迟、同步记账、重入保护）**真机验证通过**。
+
+## 20. Fn 键无效的根因 + 震动反馈（2026-10-31，3178）
+
+### 20.1 根因：双重 toggle 互相抵消
+
+```dart
+// 修前 hacker_keyboard.dart（Fn 键）
+onPressed: (tag) {
+  onToggleFunctionKeys?.call();   // toggle #1：键位条自己切页
+  _press(tag);                    // 又转发 KeyTag.fn → terminal_page: case KeyTag.fn → toggle #2
+}
+```
+
+两次 toggle 抵消 → 点 Fn 界面零变化。功能键页的返回箭头（`backToMain`）同一写法，一并坏。
+修法（`abe0524`）：Fn 与返回箭头只调 `onToggleFunctionKeys()`，不再转发 tag。
+
+排除项（逐条查过）：`KeyTag` 取值互异（`fn=-3`/`backToMain=-7`/`toggleKeyboard=-5`/`firstFunctionKey=-11..-22`）、
+switch 无穿透、F1–F12 的 tag 正常、`showingFunctionKeys` 无第三处写入。
+
+### 20.2 真机验证（用户手动）
+
+- 点 Fn → 切到 F1–F12 功能键页；返回箭头可切回（用户确认"已实机验证确认通过"）。
+- 主 agent 侧客观证据：单次点 Fn（物理坐标 `1351,1395`）前后截图 md5 由 `D650C1733352` → `2397434472B0`（界面确实变化）。
+
+### 20.3 震动反馈
+
+每个键按一次发一次 `HapticFeedback.selectionClick()`（官方 API，未引第三方包、未写 Kotlin 通道），
+长按连发由 `_Key` 控件节流。用户真机确认有感。
+
+### 20.4 3178 转屏回归（主 agent 跑）
+
+20 轮往返：**53 条 reflow 全部 `intact=true`**、`cols=51->106` 20 次全部捕获、
+`chars` 恒 638、`nowrapHash` 恒 1868893619、`rows=0:` 53/53；`scrollBack=0` 33 次，
+另 20 次为横屏（内容 26 行 > 视口 17 行，滚到底属正常）。
