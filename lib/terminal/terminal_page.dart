@@ -179,6 +179,9 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 就是用户实测的第 2 条「终端点击没有切换黑客键盘弹出/隐藏状态」。
   bool _popupKeyboardVisible = true;
 
+  /// @brief 键位条可见性的上一次日志值（只在变化时打一行 `keybar visible=…`）。
+  bool _keyRowVisibleLogged = true;
+
   /// @brief 本次按压的起始时刻：只有"短按"才算轻点（用户实测第 2 条要求
   /// 点终端切换弹出键盘，但长按是弹上下文菜单，绝不能同时切换键盘）。
   DateTime? _pressStartedAt;
@@ -1124,16 +1127,20 @@ class _TerminalPageState extends State<TerminalPage> {
     const double keyRowReserve = 196;
     final bool keyRowFits =
         media.size.height - topInset - imeTarget >= keyRowReserve;
-    // 键位条必须与"键盘终值"同帧出现（用 `imeTarget`，不是 `rawIme`）：
-    // * 它和终端在同一个 Column 里，占 70dp。若等到 `rawIme > 0` 才出现，
-    //   终端会先按"只有键盘"的高度排一次（实测 51x48 → 51x21），键位条出现后
-    //   再排一次（→ 51x14）—— 一次弹键盘两个 window-change，启动那次也一样
-    //   （`kbdshow n=1 grid=51x21` 之后紧跟 `window-change #1 51x14`）。
-    // * 键盘收起时 `imeTarget` 立即归 0，键位条同步消失，底下不留空条。
-    // 预测失准（预计要弹但实际没弹）最多换来 1 次补偿 window-change，
-    // 符合"预测 + 最多补 1 次"的口径。
-    final bool keyRowVisible =
-        _popupKeyboardVisible && keyRowFits && imeTarget > 1.0;
+    // 键位条**常驻**：用户明确要求回到 3148 的行为 —— 输入法键盘收起后
+    // Hacker 键位条仍停在屏幕底部，不许跟着收缩/消失（此前用
+    // `imeTarget > 1.0` 判可见性，键盘一收就把它藏了，是回归）。
+    // 可见性只由「用户意图 + 空间够不够」决定，**不跟 `viewInsets` 绑定**；
+    // 键盘收起时终端铺到键位条上沿，网格行数按这个高度算（一次 1 个 WC）。
+    final bool keyRowVisible = _popupKeyboardVisible && keyRowFits;
+    if (ReflowDiag.enabled && keyRowVisible != _keyRowVisibleLogged) {
+      _keyRowVisibleLogged = keyRowVisible;
+      ReflowDiag.log(
+        'keybar visible=$keyRowVisible ime=${imeTarget.toStringAsFixed(1)} '
+        'fits=$keyRowFits reserve=$keyRowReserve '
+        'avail=${(media.size.height - topInset - imeTarget).toStringAsFixed(1)}',
+      );
+    }
     // 键盘动画还没结算（首次使用、没有缓存高度时）就再排一帧读 insets。
     // 只在"无缓存/缓存失配"的这一次键盘弹出期间发生，结算完立刻停。
     if (ImeGeometry.needsFollowUp) _scheduleImeFollowUp();
@@ -1523,10 +1530,9 @@ class _TerminalPageState extends State<TerminalPage> {
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
-      // 点终端同时会把焦点要回来（`TerminalView` 自己 requestFocus），
-      // 系统会重新顶出输入法 —— 所以几何要重新按"键盘会显示"预留。
-      _keyboardExpected = true;
-      _softKeyboardVisible = true;
+      // 单击终端 = **切换 Hacker 键位条的显示/隐藏**（用户确认的原版语义）。
+      // 注意：**不动输入法键盘** —— IME 的弹出/收起只归键位条上那个 ⌨ 图标管。
+      // 键位条占位会改变终端高度，所以这次切换会带来恰好 1 个 window-change。
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
       return;
     }

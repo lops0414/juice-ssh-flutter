@@ -191,6 +191,43 @@ class TerminalReflow {
     out.add(line);
     line = BufferLine(newCols);
 
+    // 先砍掉**前导空行**：内容必须从 row 0 开始（用户验收口径：顶部对齐、
+    // 空白只在末尾）。
+    //
+    // 真机实测的病因就是这个：键盘弹起时 `viewHeight=24` 而 `lines.length=48`
+    // （缓冲带 scrollback），内容停在 23..47 行；键盘收起变高到 48 行时，
+    // xterm 只把 `_cursorY` 往下推、行不动，于是屏幕上"内容从 40% 处开始、
+    // 上方一大片空"。重建时把这段前导空行去掉，内容自然回到 0..N。
+    var leadingEmpty = 0;
+    while (leadingEmpty < out.length &&
+        out[leadingEmpty].getTrimmedLength(newCols) == 0) {
+      leadingEmpty++;
+    }
+    if (leadingEmpty > 0 && leadingEmpty < out.length) {
+      for (var k = 0; k < leadingEmpty; k++) {
+        out[k].dispose();
+      }
+      out.removeRange(0, leadingEmpty);
+    }
+
+    // 再砍掉**尾部的空行**再补到一屏。
+    //
+    // snapshot 抓的是整个 buffer（竖屏 53 行），里面往往只有前 8~20 行有内容，
+    // 后面全是未使用的空行。原样 push 回去的话 `lines.length`(48) > `viewHeight`(22)，
+    // xterm 的 `scrollBack = length - viewHeight` 会把渲染起点推到第 26 行 ——
+    // 屏幕上几乎全是空白。真机实测就是这种情况：`chars=506` 一个字符没丢，
+    // 但横屏只能看到首行和提示符两行。
+    // 尾部空行没有信息量，砍掉之后 `lines.length <= newRows`、`scrollBack = 0`，
+    // 视口正好从第 0 行开始（顶部对齐、非空行连续）。
+    while (out.length > newRows) {
+      final last = out.last;
+      if (last.getTrimmedLength(newCols) == 0) {
+        last.dispose();
+        out.removeLast();
+      } else {
+        break;
+      }
+    }
     // 缓冲区至少要够一屏，否则渲染时视口会悬空。
     while (out.length < newRows) {
       out.add(BufferLine(newCols));
@@ -324,19 +361,20 @@ class ReflowingTerminal extends Terminal {
         oldWidth >= minColumns &&
         oldHeight >= minRows;
 
-    // **宽度变了，或者高度变小**，都必须先 capture 再重建。
+    // **宽度变了、或者高度变了（两个方向都算）**，都必须先 capture 再重建。
     //
-    // 原来只判 `widthChanged`（键盘显隐=纯高度变化就走 xterm 自己的
-    // `Buffer.resize`），理由是"原版在列数不变时也只调行数"。但 xterm 的
-    // `Buffer.resize` 缩小时会**直接把顶部行从 `lines` 里删掉**，而这个 buffer
-    // 没有 scrollback 余量（`lines.length == viewHeight`），于是内容真丢：
-    // 实测竖屏 51x41 弹键盘变 51x14，`chars` 从 491 掉到 343，连按几次
-    // 键盘后只剩 69。capture→rebuild 会把超出行数的部分留在 `lines` 里
-    // （viewHeight 变小、scrollBack 变大），内容不再丢。
+    // 两个都是实测踩出来的：
+    // 1. 原来只判 `widthChanged`，纯高度变化交给 xterm 的 `Buffer.resize`。
+    //    它在**变高**时把内容**锚到底部**（新行插在顶部）——真机 51x24 收键盘
+    //    变 51x53，20 行内容停在 33..52 行，屏幕上 60% 是空的，用户看到的就是
+    //    "内容从屏幕中间开始、提示符贴底"。
+    // 2. 它在**变矮**时直接删顶部行，而这个 buffer 没有 scrollback 余量，
+    //    内容真丢（实测 51x41 弹键盘变 51x14，chars 491→343，连按几次只剩 69）。
     //
-    // 高度**变大**不需要重建：xterm 只会补空行，没有内容风险。
+    // 自己重建的语义：内容永远从第 0 行开始（顶部对齐），不够的行补在**底部**，
+    // 光标保持绝对行索引；内容比新网格高时其余部分留在 `lines` 里当 scrollback。
     final needsReflow =
-        (widthChanged || newHeight < oldHeight) && usable;
+        (widthChanged || newHeight != oldHeight) && usable;
     final snapshot =
         needsReflow ? TerminalReflow.capture(mainBuffer) : null;
 
@@ -349,7 +387,10 @@ class ReflowingTerminal extends Terminal {
         reflowCount++;
         ReflowDiag.log(
           'reflow cols=${stats.oldCols}->${stats.newCols} '
+          'rows=$oldHeight->$newHeight '
           'logical=${stats.logicalLines} physical=${stats.physicalLines} '
+          'anchor=top '
+          'contentRows=0..${stats.logicalLines > 0 ? stats.logicalLines - 1 : 0} '
           // 缓冲总行数：反复转屏时若它单调增长，就是"越转越丢"的典型病因，
           // 所以每一次 reflow 都打出来对账。
           'bufferLines=${mainBuffer.lines.length} '
@@ -357,15 +398,46 @@ class ReflowingTerminal extends Terminal {
           'nowrapHash=${stats.beforeHash}->${stats.nowrapHash} '
           'intact=${stats.intact}',
         );
+        _logRowLayout(mainBuffer);
       }
     } else if (sizeChanged) {
-      // 高度变化（键盘显隐）：xterm 自己截断/补行。这里把字符数也打出来，
-      // 用来验证"缩高不会把底部的有内容行 pop 掉"。
+      // 只会在 alt buffer 或退化尺寸时走到这里（正常的高度变化也会重建）。
+      // 这里必须显式打 `anchor=xterm` —— xterm 的 Buffer.resize 在变高时锚底、
+      // 变矮时删顶部行，两种都不是我们想要的语义。
       ReflowDiag.log(
         'resize-no-reflow cols=$oldWidth->$newWidth rows=$oldHeight->$newHeight '
-        'alt=$isUsingAltBuffer usable=$usable '
+        'alt=$isUsingAltBuffer usable=$usable anchor=xterm '
         'chars=${ReflowDiag.enabled ? ReflowDiag.nowrapChars(mainBuffer.getText()) : 0}',
       );
+      _logRowLayout(mainBuffer);
     }
+  }
+
+  /// @brief 打出新缓冲里每一行的真实位置（只有诊断构建才跑）。
+  ///
+  /// 只打 `chars` 总和是不够的：数据一个字符没丢、但行落在空白区时，
+  /// `chars`/`nowrapHash` 一模一样，屏幕上却是空的（真机横屏就是这个症状）。
+  /// 所以每次重建后都把**非空行的行号 + 行首**列出来，判定标准：
+  /// 非空行从 `row=0` 开始**连续**，`scrollBack == 0`。
+  static void _logRowLayout(Buffer buffer) {
+    if (!ReflowDiag.enabled) return;
+    final viewWidth = buffer.viewWidth;
+    var nonEmpty = 0;
+    final heads = <String>[];
+    for (var i = 0; i < buffer.lines.length; i++) {
+      final line = buffer.lines[i];
+      final len = line.getTrimmedLength(viewWidth);
+      if (len == 0) continue;
+      nonEmpty++;
+      if (heads.length < 24) {
+        heads.add('$i:${line.getText(0, math.min(20, len)).trimRight()}');
+      }
+    }
+    ReflowDiag.log(
+      'layout viewHeight=${buffer.viewHeight} lines=${buffer.lines.length} '
+      'nonEmpty=$nonEmpty '
+      'scrollBack=${buffer.lines.length - buffer.viewHeight} '
+      'anchor=top rows=${heads.join('|')}',
+    );
   }
 }
