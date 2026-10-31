@@ -340,3 +340,26 @@
 
 实测（3177）：`input tap 1340 1540` → `kbd toggle visible=true->false … shows=3 hides=4`（命中）；
 `input tap 1005 1155` → `KEYBAR visible=true/false …`（命中终端）。
+
+## 19. ⌨ 开关输入法 1:1 实测通过（2026-10-31 10:33，3177）
+
+用户真机手动连点 ⌨ **正好 10 次**，主 agent 全程 `logcat` 录制（`.research/kbd-manual.log`，257 行）：
+
+```
+kbd toggle visible=true->false  insets=906.0 shows=1 hides=3
+kbd toggle visible=false->true  insets=0.0   shows=2 hides=3
+…（共 10 条，严格交替）…
+kbd toggle visible=false->true  insets=0.0   shows=6 hides=7
+```
+
+| 指标 | 结果 |
+|---|---|
+| 点击次数 : 切换次数 | **10 : 10**（1:1） |
+| show 增量 / hide 增量 | **+5 / +5**（每次点击仅 1 次 show 或 hide） |
+| 方向 | 严格交替，无同向连发 |
+| 异常 | Exception/ANR/FATAL **0 行** |
+| 结束后 | `mCurId=SogouIME`、`mInputShown=true`、`mServedInputConnection` 非 null（能打字） |
+
+日志中 3 处"同一秒两条 toggle"经用户确认为**快速连点**（确实点了 10 次），不是单次点击双触发。
+
+结论：3177 的键盘 toggle 修复（删两次 show、去毫秒延迟、同步记账、重入保护）**真机验证通过**。
