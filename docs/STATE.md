@@ -231,3 +231,28 @@
 - alt buffer 不重排未验证（夹具无 vim/top）
 - "横屏长行贴右边缘"本语料物理上做不到（最长 51 格 < 106 列）
 - 首次安装"无缓存键盘高度"的补偿路径未验证
+
+---
+
+## 15. 真机验收失败记录（续，2026-10-31 上午）
+
+### 缺陷 5：单击终端不再能显示/隐藏 Hacker 键盘
+
+- 用户原话："怎么单击终端，hacker keyboard 又不能显示/隐藏了，必须测试。"
+- 期望语义（原版）：键盘隐藏时单击 → 弹出且**弹起即可打字**；键盘显示时单击 → 收起，**键位条仍留底部**；
+  每次单击 = 1 次切换（不多弹、不漏弹）。
+- 实测要求：`input tap` 交替 10 次，`dumpsys input_method` 的 `mInputShown` 必须严格
+  `false→true→false…`；每次动作 `kbdshow` 仅 1 条、`window-change` 增量 = 1、`grid==pty`；
+  弹起后 `input text "echo toggle"` 能回显。
+- 疑似根因：单击回调只 `requestFocus()`，焦点已存在时是 no-op → 不再 toggle；或为"防双弹"短路了 `show()`。
+  修法：键盘状态用**单一来源**（Shown/Hidden）驱动 `TextInput.show()/hide()`，不要多个布尔互相打补丁。
+
+### 目前五条待过项（同一版必须全过）
+
+| # | 项 | 判据 |
+|---|---|---|
+| 1 | 内容顶部对齐 | 第一行贴顶，空白只在末尾；转屏后同样 |
+| 2 | 键位条不随键盘消失 | 键盘收起 `keybar visible=true ime=0`，终端铺到键位条上沿 |
+| 3 | 免点击能打字 | `mServedInputConnection` 非 null，`input text` 回显 |
+| 4 | 转屏行连续 | `row=` 诊断非空行连续、从 0 开始；真机 20 次往返 |
+| 5 | 单击 toggle 键盘 | `mInputShown` 十次严格交替，每次 1 WC |
