@@ -25,8 +25,6 @@ import 'bell_notifications.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
 import 'hacker_keyboard.dart';
-import 'ime_geometry.dart';
-import 'reflow_diag.dart';
 import 'terminal_pickers.dart';
 import 'terminal_dismiss.dart';
 import 'session_host.dart';
@@ -139,17 +137,6 @@ class _TerminalPageState extends State<TerminalPage> {
   /// `Toggle Keyboard` 键维护的软键盘显隐状态（理由见 `_toggleSoftKeyboard`）。
   bool _softKeyboardVisible = false;
 
-  /// @brief 是否**预期**系统输入法此刻占着屏幕（决定要不要预留键盘高度）。
-  ///
-  /// 与 [_softKeyboardVisible] 的区别：后者用于"要不要再调一次 `TextInput.show`"，
-  /// 这个是给**几何**用的预测。初始为 true —— 原版连上终端就自动顶出输入法，
-  /// 所以建 shell 时就要按"含键盘终值"的尺寸建，否则键盘真弹出来时会多一个
-  /// `window-change`（用户看到第二个提示符）。
-  ///
-  /// 手动收起键盘（`Toggle Keyboard`）时必须同步置 false，否则键盘收起了、
-  /// 布局却仍预留一块键盘高度的空白 —— 就是用户说的"键位条下面有空条"。
-  bool _keyboardExpected = true;
-
   /// @brief 上一次看到的会话状态，用来识别"刚连上"这个瞬间。
   ///
   /// 上一次看到的会话状态，用来识别"刚连上"这个瞬间（原版连上就自动弹输入法）。
@@ -178,9 +165,6 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 也就是说**点终端**才是弹窗键盘的开关。此前键位条常显、点终端毫无反应，
   /// 就是用户实测的第 2 条「终端点击没有切换黑客键盘弹出/隐藏状态」。
   bool _popupKeyboardVisible = true;
-
-  /// @brief 键位条可见性的上一次日志值（只在变化时打一行 `keybar visible=…`）。
-  bool _keyRowVisibleLogged = true;
 
   /// @brief 本次按压的起始时刻：只有"短按"才算轻点（用户实测第 2 条要求
   /// 点终端切换弹出键盘，但长按是弹上下文菜单，绝不能同时切换键盘）。
@@ -229,13 +213,6 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
-    // 验收 1 的时间基准：进终端页这一刻归零，于是日志里的 `+NNNms`
-    // 就是"点连接 → 出现提示符"的口径（`shell opened +NNNms`）。
-    // 每次进终端页都重置键盘几何状态：`_seenPositive` 若从上一次会话残留下来，
-    // 启动时就**不再预测**缓存高度，键盘弹出会多一次 resize（多一个提示符）。
-    ImeGeometry.reset();
-    ReflowDiag.reset();
-    ReflowDiag.mark('page init');
     _showTutorial = !SettingsController.instance.terminalTutorialSeen;
     // 会话归 SessionHost 所有，页面只**附着**。已经有活动会话时直接接上
     // （原版从通知栏回到终端也是这个语义），不再重复建连。
@@ -563,15 +540,10 @@ class _TerminalPageState extends State<TerminalPage> {
     final visible = await JuiceSystemUi.isImeVisible() ?? _softKeyboardVisible;
     if (visible) {
       _softKeyboardVisible = false;
-      // 手动收起键盘：几何也要跟着放掉预留高度，否则键位条下面留一条空白。
-      _keyboardExpected = false;
       _terminalFocus.unfocus();
       await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     } else {
-      // 原生侧说不可见，但 Dart 记账可能还是 true（用户用系统手势划过键盘）：
-      // 用 force 允许重弹，否则这个键会"点了没反应"。
-      _keyboardExpected = true;
-      await _showSoftKeyboard(force: true);
+      await _showSoftKeyboard();
     }
   }
 
@@ -690,36 +662,37 @@ class _TerminalPageState extends State<TerminalPage> {
     _terminalStuckToBottom = true;
   }
 
-  /// @brief 本页累计显式调用 `TextInput.show()` 的次数（打点/验收用）。
-  ///
-  /// 一次用户动作只允许 **1 次**。用户报的"双弹"就是这里涨到 2 以上。
-  int _kbdShowCount = 0;
-
   /// @brief 把输入法顶出来。
   ///
-  /// 旧实现里有 `80 + 60 + 120 + 600 + 80 = 940ms` 的连续 sleep + **三次**
-  /// `TextInput.show`，目的只是"等焦点 attach 好"。那既拖慢体感（连上后近一秒
-  /// 才弹键盘），又会让平台层看到多次 show（用户报的"双弹"）。
+  /// 把输入法顶出来（`_toggleSoftKeyboard` 的显示分支；连上终端时也用它）。
   ///
-  /// 现在只保留必要动作：`requestFocus` → 等**一帧**（焦点 attach 发生在这一帧
-  /// 的帧末，不是靠睡眠）→ 一次 `TextInput.show`。延迟从 ~940ms 降到 ~16ms。
-  Future<void> _showSoftKeyboard({bool force = false}) async {
+  /// 焦点 attach 存在时序差，所以中间穿插几次延迟与 focus 重试。
+  Future<void> _showSoftKeyboard() async {
     // 诊断构建（`--dart-define=NO_KEYBOARD_FOCUS=true`）：不抢焦点。
     // 一旦终端页聚焦键盘输入，OPPO 的 `OplusSecurityInputMethod` 会盖上来，
     // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
     if (DiagProbe.noKeyboardFocus) return;
-    // 幂等：已经记着"键盘可见"就不再要求一次。`force` 只给 Toggle Keyboard 用
-    // （系统手势把键盘划下去之后，Dart 侧记账仍是 true，必须允许重弹）。
-    if (_softKeyboardVisible && !force) return;
     _softKeyboardVisible = true;
-    _keyboardExpected = true;
-    _kbdShowCount++;
-    ReflowDiag.log('kbdshow n=$_kbdShowCount grid=${_controller.terminal.viewWidth}'
-        'x${_controller.terminal.viewHeight}');
     _terminalFocus.requestFocus();
-    // 等一帧，让焦点真正 attach 到文本输入客户端（不引入任何人为时长）。
-    await WidgetsBinding.instance.endOfFrame;
+    // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
+    // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    // 用户实测："终端里用 Android 键盘打什么都输入不了"（键盘弹着但文本进不去）。
+    // 只 `requestFocus()` 不够：`TerminalView` 在连接期刚重建过，焦点节点可能仍是
+    // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 键盘显示着、打字没反应。
+    // 所以先 `unfocus()` 再 `requestFocus()`，强制走一次 attach，然后才要求显示输入法。
+    _terminalFocus.unfocus();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    _terminalFocus.requestFocus();
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+    // 用户实测：连上后键盘自动弹出，但这时**打字没反应**，点一下屏幕（重新触发焦点）
+    // 就能打字了 —— 说明"弹出输入法"与"文本输入客户端真正挂上"之间存在时序差。
+    // 这里在弹出之后再补一次 focus + show，等价于用户那一下点击，用户就不必再点。
+    await Future<void>.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
+    _terminalFocus.requestFocus();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
   }
 
@@ -1025,14 +998,7 @@ class _TerminalPageState extends State<TerminalPage> {
     /// 什么时候消失，任何 await 都不能排在它前面。
     void popPage() {
       if (!mounted) return;
-      // 验收 5 的口径：点按钮 → **主界面首帧** ≤ 50ms。
-      // 这里量的是"同步 pop"到"下一帧绘制完成"的间隔。
-      final watch = Stopwatch()..start();
-      ReflowDiag.log('dismiss pop');
       Navigator.of(context).pop();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        ReflowDiag.log('home_frame +${watch.elapsedMilliseconds}ms');
-      });
     }
 
     if (choice == 'no') {
@@ -1047,8 +1013,6 @@ class _TerminalPageState extends State<TerminalPage> {
       dismissThenCleanup(
         pop: popPage,
         cleanup: () => SessionHost.instance.close(widget.connection.id),
-        trace: (event, micros) =>
-            ReflowDiag.log('dismiss $event +${micros ~/ 1000}ms'),
       );
       return;
     }
@@ -1056,26 +1020,6 @@ class _TerminalPageState extends State<TerminalPage> {
     // 「是」= 保持会话在后台跑：本来就没有要清理的东西，直接退出。
     // 这个分支在改动前后**完全一致**（历来就是同步 pop，没有 await 过任何东西）。
     popPage();
-  }
-
-  /// @brief 是否已经排过一次"读 insets 的下一帧"。
-  bool _followUpScheduled = false;
-
-  /// @brief 上一帧记录过的视觉位移 / 原始 insets（只在变化时打点）。
-  double _loggedShift = 0;
-  double _loggedRaw = -1;
-
-  /// @brief 排一帧再读一次 insets（键盘动画结算用）。
-  ///
-  /// 只在 `ImeGeometry.needsFollowUp` 为真时调用，也就是"有缓存但对不上"或
-  /// "没有缓存"的那一次键盘弹出。**不设任何时长**：结算完成后就不再排队。
-  void _scheduleImeFollowUp() {
-    if (_followUpScheduled) return;
-    _followUpScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _followUpScheduled = false;
-      if (mounted) setState(() {});
-    });
   }
 
   // ---------------------------------------------------------- 构建 --
@@ -1087,76 +1031,7 @@ class _TerminalPageState extends State<TerminalPage> {
     // **真正的状态栏高度**。必须在这里（Scaffold 之外）取：Scaffold 会给 body 的
     // MediaQuery 里再叠加一个 AppBar 高度，body 内读到的 `padding.top` 是
     // 状态栏 + 56 —— 本页实测 104.8dp，而真正的状态栏只有 48.8dp。
-    //
-    // 用 `viewPadding` 而不是 `padding`：后者会被 `viewInsets` 影响，转屏那一帧
-    // 先给 0、下一帧才给 48.8dp（实测横屏 107 列时 19 行 → 13 行 → 19 行，
-    // 一次转屏变成 2 个 window-change）。`viewPadding` 不受键盘影响，转屏首帧
-    // 就是正确值。
-    final topInset = MediaQuery.viewPaddingOf(context).top;
-
-    // ---------------------------------------------------------- 键盘几何 --
-    //
-    // 三件事必须同时成立（用户第 2 条验收）：
-    // 1. 一次键盘显隐 = **1 次 resize / 最多 1 个 window-change**；
-    // 2. 键位条下面**不能有空条**（静止时键位条下沿 == 键盘上沿）；
-    // 3. 键位条要**平滑跟手**（动画期间不能瞬移）。
-    //
-    // 做法：布局只用**终值**（缓存值，见 `ImeGeometry`），第一帧就到终值 ——
-    // 于是键盘动画期间网格/缓冲一次都不动；视觉上再把这个盒子整体下移
-    // `终值 - 当前 insets`，让底边始终贴住键盘上沿。布局恒定 + 视觉跟随。
-    final media = MediaQuery.of(context);
-    final landscape = media.size.width > media.size.height;
-    final rawIme = media.viewInsets.bottom;
-    // 原版连上终端就自动顶出输入法，所以"连接中/已连接"都按"会弹键盘"预测：
-    // 建 shell 时就用含键盘终值的几何，启动阶段才有机会做到 0 个 window-change。
-    final keyboardExpected = _keyboardExpected &&
-        (_controller.state == TerminalSessionState.connecting ||
-            _controller.state == TerminalSessionState.connected);
-    final imeTarget = ImeGeometry.update(
-      raw: rawIme,
-      landscape: landscape,
-      keyboardExpected: keyboardExpected,
-    );
-    final visualShift = ImeGeometry.visualShift(rawIme);
-
-    // 键位条让位：横屏 + 键盘时"整屏高 − 状态栏 − 键盘终值"只剩 125dp 左右，
-    // 再压掉 70dp 的两行键位条，终端只剩 **5 行** —— 那既是用户看不清的尺寸，
-    // 也会让 `rows < 8` 的网格被判成退化尺寸，导致 grid 与 pty 脱节。
-    // 口径：可用高度放不下「键位条 70dp + 至少 12 行（约 126dp）」时键位条主动隐藏；
-    // 用户点终端仍按原语义切换 `_popupKeyboardVisible`（意图不丢，只是暂时让位）。
-    const double keyRowReserve = 196;
-    final bool keyRowFits =
-        media.size.height - topInset - imeTarget >= keyRowReserve;
-    // 键位条**常驻**：用户明确要求回到 3148 的行为 —— 输入法键盘收起后
-    // Hacker 键位条仍停在屏幕底部，不许跟着收缩/消失（此前用
-    // `imeTarget > 1.0` 判可见性，键盘一收就把它藏了，是回归）。
-    // 可见性只由「用户意图 + 空间够不够」决定，**不跟 `viewInsets` 绑定**；
-    // 键盘收起时终端铺到键位条上沿，网格行数按这个高度算（一次 1 个 WC）。
-    final bool keyRowVisible = _popupKeyboardVisible && keyRowFits;
-    if (ReflowDiag.enabled && keyRowVisible != _keyRowVisibleLogged) {
-      _keyRowVisibleLogged = keyRowVisible;
-      ReflowDiag.log(
-        'keybar visible=$keyRowVisible ime=${imeTarget.toStringAsFixed(1)} '
-        'fits=$keyRowFits reserve=$keyRowReserve '
-        'avail=${(media.size.height - topInset - imeTarget).toStringAsFixed(1)}',
-      );
-    }
-    // 键盘动画还没结算（首次使用、没有缓存高度时）就再排一帧读 insets。
-    // 只在"无缓存/缓存失配"的这一次键盘弹出期间发生，结算完立刻停。
-    if (ImeGeometry.needsFollowUp) _scheduleImeFollowUp();
-
-    // 视觉位移序列（"平滑跟手"的可数证据）：位移必须随 insets 连续变化，
-    // 而不是从 0 直接跳到终值。只在变化超过 0.5dp 时打一行，避免刷屏。
-    if ((visualShift - _loggedShift).abs() > 0.5 ||
-        (rawIme - _loggedRaw).abs() > 0.5) {
-      _loggedShift = visualShift;
-      _loggedRaw = rawIme;
-      ReflowDiag.log(
-        'kbdshift raw=${rawIme.toStringAsFixed(1)} '
-        'target=${imeTarget.toStringAsFixed(1)} '
-        'shift=${visualShift.toStringAsFixed(1)}',
-      );
-    }
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return PopScope(
       canPop: false,
@@ -1166,11 +1041,6 @@ class _TerminalPageState extends State<TerminalPage> {
       },
       child: Scaffold(
         backgroundColor: _controller.surfaceTheme.background,
-        // **必须 false**：默认 `true` 会让 body 高度逐帧跟着键盘 insets 动画
-        // 收缩/变高，每帧都触发 xterm 的 resize → 每帧一个 window-change →
-        // 远端 shell 每帧重画一次提示符。键盘高度改由下面的 `Padding` 按
-        // **终值**留出，第一帧就是最终几何。
-        resizeToAvoidBottomInset: false,
         // 原版终端**没有实心标题栏**：实测它的 view 从状态栏（y=128）就开始，
         // 整片底色是 `#254E59`（= 主题背景 + 12% 白），动作按钮
         // `[985,138][1080,264]` 是**浮在终端上**的。所以这里让 body 伸到
@@ -1208,60 +1078,47 @@ class _TerminalPageState extends State<TerminalPage> {
         ),
         body: Stack(
           children: [
-            // 终端与键位条在**同一个盒子**里（`Column[Expanded(终端), 键位条]`），
-            // 盒子高度 = 整屏 − 键盘**终值**。规则明确禁止把键位条做成悬浮
-            // overlay：那样键盘动画期间两者相对位置会漂。
-            //
-            // 盒子再整体下移 `visualShift`，底边就贴住**当前**键盘上沿 ——
-            // 布局一次都不改（网格恒定），视觉却平滑跟手。
-            Positioned.fill(
-              child: Transform.translate(
-                offset: Offset(0, visualShift),
-                child: Padding(
-                  padding: EdgeInsets.only(bottom: imeTarget),
-                  child: Column(
-                    children: [
-                      // 连接中**也要给键位条占位**：建 shell 用的是首帧布局算出的
-                      // 行列数；若连接中少 70dp 键位条、连上后再出现，终端高度会变
-                      // 一次 → 一个额外的 window-change → 用户看到第二个提示符。
-                      // 连接画面是整屏不透明的，这条占位看不见。
-                      if (position == 0 && keyRowVisible)
-                        // 键位条放到终端上方时会被状态栏盖掉上半截 —— 用**真正的**
-                        // 状态栏高度（`topInset`）让位。
-                        Padding(
-                          padding: EdgeInsets.only(top: topInset),
-                          child: _buildKeyRow(),
-                        ),
-                      Expanded(
-                        child: Padding(
-                          // 键位条在上方时它自己已经让出了状态栏高度；终端这里再让
-                          // 一次就会多出一条空隙（用户报过"黑客键盘底端多出来一截"）。
-                          padding: EdgeInsets.only(
-                            top: (position == 0 && keyRowVisible)
-                                ? 0
-                                : topInset,
-                          ),
-                          child: _buildBody(),
-                        ),
-                      ),
-                      if (position == 1 && keyRowVisible) _buildKeyRow(),
-                      // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
-                      if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
-                    ],
+            Column(
+              children: [
+                if (position == 0 && _popupKeyboardVisible && !_connectingNow)
+                  // 终端页是 `extendBodyBehindAppBar: true`（body 从 y=0 开始），
+                  // 键位条放到终端上方时会被状态栏盖掉上半截 —— 用户报的
+                  // "Above Terminal 布局没有显示全"。这里补上**真正的状态栏高度**
+                  // （`topInset`，不是 body 内被 Scaffold 加过 AppBar 高度的那个值）。
+                  Padding(
+                    padding: EdgeInsets.only(top: topInset),
+                    child: _buildKeyRow(),
+                  ),
+                Expanded(
+                  // 原版终端页的窗口从状态栏底边（y=128）开始，
+                  // `o_term.png` 实测第一行墨迹 y=137 = 128 + 9（字形在行内的偏移）。
+                  // 本复刻是 edge-to-edge（body 真的从 y=0 起），所以要自己让出状态栏，
+                  // 否则第 0 行会被状态栏盖掉（实测首行墨迹落在 128）。
+                  child: Padding(
+                    // 键位条在**终端上方**时，它自己已经让出了状态栏高度（上面那个
+                    // `Padding(top: topInset)`）；终端这里再让一次，就会在
+                    // **键位条底端**多出一条和状态栏一样高的空隙 —— 用户报的
+                    // "黑客键盘设置成从终端上面弹出，黑客键盘底端高度会莫名多出来一截"。
+                    // 只有键位条**没在上方**（下置 / 已收起）时终端才需要自己让位。
+                    padding: EdgeInsets.only(
+                      top: (position == 0 && _popupKeyboardVisible)
+                          ? 0
+                          : topInset,
+                    ),
+                    // 页面级不再剥夺任何拖动设备：`dragDevices` 一旦为空，普通 shell 就
+                    // 彻底滑不动，而它依赖的"交互式程序"标志会误判/滞留（普通 shell 自己
+                    // 开鼠标上报模式、全屏程序退出未复位、保活会话沿用旧值、页面不重建导致
+                    // 配置过期）。禁滑改为只作用在终端自身的滚动体上（见 `_buildTerminal`），
+                    // 判据用实时的 `terminal.isUsingAltBuffer`。
+                    child: _buildBody(),
                   ),
                 ),
-              ),
+                if (position == 1 && _popupKeyboardVisible && !_connectingNow) _buildKeyRow(),
+                // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
+                // 此前它挂在 Column 最前面，跑到了屏幕顶端（用户报的第 1 条）。
+                if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
+              ],
             ),
-            // 加载层放在 **Stack 最外层** 的 `Positioned.fill`：整屏覆盖。
-            // 历史上它被塞进终端那个盒子里，一旦键盘几何变化就只盖住上半截。
-            if (_connectingNow)
-              Positioned.fill(
-                child: _ConnectingView(
-                  message: _controller.progress,
-                  log: _controller.connectLog,
-                  host: _connectingHost,
-                ),
-              ),
             // 教程层盖在终端之上（原版把它 addView 到根布局并 bringChildToFront，
             // 所以连键盘条一起盖住）；`tutorial_terminal.xml` 里整层 alpha=0.7。
             if (_showTutorial)
@@ -1530,10 +1387,10 @@ class _TerminalPageState extends State<TerminalPage> {
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
-      // 单击终端 = **切换 Hacker 键位条的显示/隐藏**（用户确认的原版语义）。
-      // 注意：**不动输入法键盘** —— IME 的弹出/收起只归键位条上那个 ⌨ 图标管。
-      // 键位条占位会改变终端高度，所以这次切换会带来恰好 1 个 window-change。
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+      // 诊断：单击终端只切**键位条**，IME 状态不许变（用户验收口径）。
+      debugPrint('KEYBAR visible=$_popupKeyboardVisible '
+          'ime=${MediaQuery.viewInsetsOf(context).bottom}');
       return;
     }
     _handleHorizontalSwipe(event);
@@ -1590,14 +1447,6 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 没有任何键位条（用户实测指出我们旧版把 hacker keyboard 也画出来了）。
   bool get _connectingNow =>
       _controller.state == TerminalSessionState.connecting;
-
-  /// @brief 连接页中央那行主机名（昵称为空时退回地址）。
-  String get _connectingHost => widget.connection.address.isEmpty
-      ? widget.connection.nickname
-      : widget.connection.nickname.isNotEmpty
-          ? widget.connection.nickname
-          : widget.connection.address;
-
   /// @brief 按会话状态切换正文：连接中 / 连接失败 / 已连接或已关闭。
   Widget _buildBody() {
     switch (_controller.state) {
@@ -1608,13 +1457,30 @@ class _TerminalPageState extends State<TerminalPage> {
         // 多出一行，粘底显示又把第一行顶到状态栏之外 —— 这正是用户实测的
         // "连接成功终端显示内容不完全，被状态栏遮挡；点一次键位条
         // （触发一次布局变化）后内容显示恢复正常"。
-        //
-        // 连接画面是整屏不透明的一层（见 build 里 Stack 最外层的
-        // `_ConnectingView`），终端在其后看不见，观感与改动前完全一致。
-        //
-        // 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，前面那条
-        // "先布局再收第一个字节"的约束就白写了。
-        return Opacity(opacity: 0, child: _buildTerminal());
+        // 连接画面是整块不透明径向渐变（`_ConnectingView`），终端在其后看不见，
+        // 观感与改动前完全一致。
+        return Stack(
+          children: [
+            // 连接期间终端整块隐掉（不是从树里摘掉，否则拿不到真实行列数）。
+            //
+            // 用 `Opacity(0)` 而不是 `Offstage`：后者不参与布局，前面那条
+            // "先布局再收第一个字节"的约束就白写了。整块透明后，终端下面的
+            // hacker keyboard 也一并看不见 —— 原版连接中只有黑底 + 柠檬 + 文案，
+            // 没有键位条。
+            Positioned.fill(child: Opacity(opacity: 0, child: _buildTerminal())),
+            Positioned.fill(
+              child: _ConnectingView(
+                message: _controller.progress,
+                log: _controller.connectLog,
+                host: widget.connection.address.isEmpty
+                    ? widget.connection.nickname
+                    : widget.connection.nickname.isNotEmpty
+                        ? widget.connection.nickname
+                        : widget.connection.address,
+              ),
+            ),
+          ],
+        );
       case TerminalSessionState.failed:
         return _FailureView(
           failure: _controller.failure,
@@ -1663,16 +1529,10 @@ class _TerminalPageState extends State<TerminalPage> {
                 );
                 final extraX = size.width - fit.width;
                 final extraY = size.height - fit.height;
-                // 横向余量**左右各一半**，不要全给右边：全给右边时网格从 x=0
-                // 起画，字形最左的墨水就压在屏幕第 0 列上，肉眼看起来像被切掉
-                // 了半个字（`W`、`2`、`L` 这类贴左的字形尤其明显）。
-                // 平分之后左边界留出 extraX/2（本机 density 720 下是 3px），
-                // 列数不变、折行点不变。
-                final double padX = extraX > 0 ? extraX / 2.0 : 0.0;
                 _terminalViewPadding = EdgeInsets.fromLTRB(
-                  margin + padX,
                   margin.toDouble(),
-                  margin + padX,
+                  margin.toDouble(),
+                  margin + (extraX > 0 ? extraX : 0),
                   margin + (extraY > 0 ? extraY : 0),
                 );
                 _cellSizePx = cell;

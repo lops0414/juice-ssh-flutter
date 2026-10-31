@@ -12,12 +12,11 @@ import '../net/mdns_resolver.dart';
 import '../ssh/isolated_ssh_session.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
+import 'terminal_reflow.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
-import 'reflow_diag.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
-import 'terminal_reflow.dart';
 import 'terminal_themes.dart';
 
 /// @brief 会话所处的阶段。
@@ -206,13 +205,16 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
   ///
-  /// 用 [ReflowingTerminal] 而不是裸 `Terminal`：它的 `resize` 覆写实现了
-  /// "快照 → 改尺寸 → 按新列宽逐字符重放"，也就是原版 `UnicodeTranscript`
-  /// 在列数变化时走的那条慢速重建路径（详见 `terminal_reflow.dart`）。
-  late final ReflowingTerminal terminal = ReflowingTerminal(
+  /// 用 [ReflowingTerminal]（**唯一**相对 3148 交互基线的改动）：它只在
+  /// `resize` 里做"快照 → 改尺寸 → 重建"，保证转屏/键盘改尺寸时逐字符不丢、
+  /// 重建后内容从第 0 行开始；布局、键盘、键位条逻辑一律保持 3148 原样。
+  late final Terminal terminal = ReflowingTerminal(
     maxLines: scrollbackLines,
-    // **不用 xterm 自带的 reflow**：它在环形缓冲上有行序错位与 null 洞的
-    // 历史缺陷（AGENTS.md 第 4 条）。上面那个子类走自研的"快照 → 重建 → 重放"。
+    // **不重排**：原版终端是 Android Terminal Emulator 的 emulatorview，
+    // `TerminalEmulator.setScreenSize()` 只把每行按新宽度裁/补，**从不重新折行**。
+    // xterm 默认会 reflow（合并被换行的行、再按新宽度重折），旋转时本地网格与
+    // 远端 shell 的重绘对不齐，历史行就被覆盖 —— 用户实测"转回竖屏 pwd 没了"。
+    // 关掉 reflow 后行为与原版一致：内容永不因旋转而丢失。
     reflowEnabled: false,
     platform: TerminalTargetPlatform.android,
     onOutput: _handleTerminalOutput,
@@ -237,44 +239,13 @@ class TerminalSessionController extends ChangeNotifier {
   SshFailure? _failure;
   /// @brief 远端通过转义序列设置的窗口标题，可能为 null。
   String? _terminalTitle;
-  /// @brief xterm **当前可见网格**的列数（退化尺寸也照实记录）。
-  ///
-  /// 与 [ _ptyCols ] 分开是硬要求：渲染器在退化尺寸下确实按它布局，而 PTY
-  /// 那边仍停在上一个可用尺寸 —— 两者在这段时间里**本来就不相等**，
-  /// 合成一个字段会让"去重"和"grid==pty"两条判断同时失真。
-  int _gridCols = 80;
-
-  /// @brief 已经发给远端的 `window-change` 次数（打点/验收用）。
-  int _windowChanges = 0;
-
-  /// @brief 本地接收到的 resize 请求次数（含退化尺寸与会话未就绪的那些）。
-  int _resizeApplied = 0;
-
-  /// @brief 本次会话累计的 `window-change` 次数。
-  ///
-  /// 验收口径：一次用户动作（转屏 / 键盘显隐）= **最多 1 个**。
-  /// 重复提示符就是多次 `SIGWINCH` 的指纹，所以这个数是主证据之一。
-  int get windowChanges => _windowChanges;
-
-  /// @brief 本地 resize 请求次数（`grid` 结算次数）。
-  int get resizeApplied => _resizeApplied;
-
-  /// @brief 当前网格列数。
-  int get columns => _gridCols;
-
-  /// @brief 当前网格行数。
-  int get rows => _gridRows;
+  /// @brief 当前终端列数，随 [Terminal] 的 resize 回调更新。
+  int _columns = 80;
 
   /// @brief 初始行数。
   ///
   /// 原版 `initializeEmulator(80, 25)`，所以是 25 行而不是常见的 24。
-  int _gridRows = 25;
-
-  /// @brief **最后一次真正发给 PTY** 的列数（去重与 `grid==pty` 的唯一依据）。
-  int _ptyCols = 80;
-
-  /// @brief **最后一次真正发给 PTY** 的行数。
-  int _ptyRows = 25;
+  int _rows = 25;
 
   /// @brief Ctrl 待生效标志。
   ///
@@ -439,8 +410,8 @@ class TerminalSessionController extends ChangeNotifier {
         onPassword: askPassword,
         onProgress: reportProgress,
         terminalType: settings.terminalType,
-        columns: _gridCols,
-        rows: _gridRows,
+        columns: _columns,
+        rows: _rows,
         useUtf8: settings.terminalUtf8,
         agentForwarding: settings.sshAgentForwarding,
         portForwards: portForwards,
@@ -452,23 +423,6 @@ class TerminalSessionController extends ChangeNotifier {
 
       _session = session;
       _state = TerminalSessionState.connected;
-      // PTY 就是按 `_gridCols x _gridRows` 建起来的（见上面 `columns/rows`），
-      // 这里同步基准，否则 `shell opened` 会打出 `pty=80x25 same=false` 这种
-      // 自相矛盾的证据（PTY 已经是新尺寸，只是记录没跟上）。
-      _ptyCols = _gridCols;
-      _ptyRows = _gridRows;
-
-      // 验收 1 的度量口径：**点连接 → 出现提示符**的毫秒数。
-      // 'shell opened' 打的是"通道 + shell 都建好"的时刻，紧随其后的就是远端
-      // 第一屏输出（提示符）。`windowChanges` 在这里必须是 0 —— 启动阶段任何
-      // `SIGWINCH` 都会让 shell 重画提示符，用户看到的就是"提示符出现两次"。
-      ReflowDiag.log(
-        'shell opened +${ReflowDiag.elapsedMs}ms '
-        'cols=${terminal.viewWidth} rows=${terminal.viewHeight} '
-        'pty=${_ptyCols}x$_ptyRows '
-        'same=${_ptyCols == _gridCols && _ptyRows == _gridRows} '
-        'windowChanges=$_windowChanges applied=$_resizeApplied',
-      );
 
       // 端口转发：真正的监听与拨通道都在 worker isolate 里完成，
       // 这里只把控制端登记到注册表，供转发列表页的开关使用。
@@ -647,77 +601,15 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
-  ///
-  /// 这里是"一次用户动作最多 1 个 window-change"的**唯一出口**：
-  /// xterm 只在 `cols/rows` 真的变化时才回调（`render.dart` 的
-  /// `_updateViewportSize` 做等值判断），但焦点/输入框变化会让它重新布局，
-  /// 因此这里还要再挡一层"同尺寸重复"。
-  ///
-  /// 退化尺寸（`<20` 列 / `<5` 行）只更新**网格记录**、不发 window-change：
-  /// 那种尺寸下远端 shell 会画出无法阅读的乱行，宁可让 PTY 停留在上一个
-  /// 可用尺寸。
   void _handleTerminalResize(
     int width,
     int height,
     int pixelWidth,
     int pixelHeight,
   ) {
-    // 网格记录：xterm 确实按这个尺寸布局了，退化也照实记。
-    _gridCols = width;
-    _gridRows = height;
-
-    if (width < ReflowingTerminal.minColumns ||
-        height < ReflowingTerminal.minRows) {
-      ReflowDiag.log(
-        'resize-degenerate cols=$width rows=$height '
-        'grid=${width}x$height pty=${_ptyCols}x$_ptyRows ignored=true',
-      );
-      return;
-    }
-
-    final session = _session;
-    if (session == null) {
-      // 会话还没建好：尺寸只作为建连参数（`columns/rows`），不产生
-      // window-change。PTY 一建立就是这套尺寸，所以这里记为"已同步"。
-      ReflowDiag.log(
-        'resize-preconnect grid=${width}x$height '
-        'pty=${_ptyCols}x$_ptyRows -> adopted (no session yet) '
-        'windowChanges=$_windowChanges',
-      );
-      _ptyCols = width;
-      _ptyRows = height;
-      return;
-    }
-
-    // **同尺寸绝不再发**，而且必须跟"**最后一次真正发给 PTY** 的尺寸"比 ——
-    // 不能跟"最后观测到的网格值"比：`87x45(发) → 87x77(退化被忽略) → 87x45`
-    // 这种序列里，网格最后又回到 87x45，若拿它当基准就会误判成"没变"或
-    // 反过来多发一次，两种都会多一个 SIGWINCH。
-    if (width == _ptyCols && height == _ptyRows) {
-      ReflowDiag.log(
-        'resize-duplicate grid=${width}x$height '
-        'pty=${_ptyCols}x$_ptyRows ignored=true',
-      );
-      return;
-    }
-
-    ReflowDiag.log(
-      'resize send grid=${width}x$height '
-      'before pty=${_ptyCols}x$_ptyRows '
-      '(window-change #${_windowChanges + 1})',
-    );
-    _windowChanges++;
-    _resizeApplied++;
-    session.resize(width, height,
-        pixelWidth: pixelWidth, pixelHeight: pixelHeight);
-    _ptyCols = width;
-    _ptyRows = height;
-    // 真正的对账（不是"刚赋过值"的自证）：PTY 侧记录 vs 网格。
-    ReflowDiag.log(
-      'after window-change #$_windowChanges pty=${_ptyCols}x$_ptyRows '
-      'grid=${_gridCols}x$_gridRows '
-      'same=${_ptyCols == _gridCols && _ptyRows == _gridRows}',
-    );
+    _columns = width;
+    _rows = height;
+    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
   }
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。

@@ -393,24 +393,14 @@ class _KeyState extends State<_Key> {
     if (widget.icon != null) {
       child = Icon(widget.icon, size: 18, color: widget.foreground);
     } else {
-      // 用 `FittedBox(scaleDown)` 而不是让 `Text` 自己裁：
-      // 每个键是 `Expanded`，宽度 = 屏宽 / flex 总和。density 420 时是
-      // 411dp/8 ≈ 51dp，`Home` 放得下；density 720（本机验收用的模拟器
-      // 只宽 240dp）时只有 30dp，`Home` 的 4 个 14sp 字符要 ~30.4dp，
-      // 于是被 `TextOverflow.clip` 切成 `Ho`（`PgUp`→`PgU`、`PgDn`→`PgD`）。
-      // 缩放而不是裁，标签就永远完整；行高不变，键位条总高也不变。
-      child = FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          widget.label ?? '',
-          maxLines: 1,
-          softWrap: false,
-          overflow: TextOverflow.visible,
-          style: TextStyle(
-            color: widget.foreground,
-            fontSize: widget.fontSize,
-            fontWeight: widget.bold ? FontWeight.bold : FontWeight.normal,
-          ),
+      child = Text(
+        widget.label ?? '',
+        maxLines: 1,
+        overflow: TextOverflow.clip,
+        style: TextStyle(
+          color: widget.foreground,
+          fontSize: widget.fontSize,
+          fontWeight: widget.bold ? FontWeight.bold : FontWeight.normal,
         ),
       );
     }
