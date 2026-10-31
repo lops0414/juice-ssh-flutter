@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app/i18n.dart';
 import 'escape_characters.dart';
@@ -59,7 +60,19 @@ class HackerKeyboard extends StatelessWidget {
   static const double rowHeight = 35;
 
   /// @brief 把按键 tag 转交给上层。
-  void _press(int tag) => onKeyTag(tag);
+  /// @brief 只发触感反馈，不转发按键。
+  ///
+  /// Fn / 返回主键页这类**纯 UI 键**用它：它们不该把 tag 发进 session
+  /// （`_onKeyTag` 里 `case KeyTag.fn` 也会 toggle，两个 toggle 抵消
+  /// 就成了用户实测的"点 Fn 没反应"）。
+  void _hapticOnly() => unawaited(HapticFeedback.selectionClick());
+
+  void _press(int tag) {
+    // 原版 Hacker's Keyboard 每按一下都有触感。用官方 `HapticFeedback`，
+    // 一次按键只发一次；`_Key.autoRepeat` 的长按连发由控件自己节流。
+    _hapticOnly();
+    onKeyTag(tag);
+  }
 
   /// @brief 构建键行：主键页或功能键页。
   @override
@@ -157,8 +170,11 @@ class HackerKeyboard extends StatelessWidget {
                 autoRepeat: false,
                 foreground: foreground,
                 onPressed: (tag) {
+                  // 只切页面 + 震动，**不** `_press(tag)`：转发了会与
+                  // `_onKeyTag` 的 `case KeyTag.fn` 再 toggle 一次而抵消
+                  // （用户实测"点 Fn 没有任何反应"）。
+                  _hapticOnly();
                   onToggleFunctionKeys?.call();
-                  _press(tag);
                 },
               ),
             ],
@@ -266,8 +282,11 @@ class HackerKeyboard extends StatelessWidget {
                 autoRepeat: false,
                 foreground: foreground,
                 onPressed: (tag) {
+                  // 只切页面 + 震动，**不** `_press(tag)`：转发了会与
+                  // `_onKeyTag` 的 `case KeyTag.fn` 再 toggle 一次而抵消
+                  // （用户实测"点 Fn 没有任何反应"）。
+                  _hapticOnly();
                   onToggleFunctionKeys?.call();
-                  _press(tag);
                 },
               ),
             ],
