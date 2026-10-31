@@ -237,10 +237,26 @@ class TerminalReflow {
     buffer.lines.pushAll(out);
     line.dispose();
 
+    // 光标必须落在**最后一个非空行的下一行、列 0**（内容末尾），绝不能落到
+    // 屏幕底部。病灶：原实现 `cursorLine ?? out.length - 1` —— 重放时若没能
+    // 对上 `cursorOffset`（远端输出与快照不同步时会发生），就退化成"最后一行"，
+    // 而补满一屏之后最后一行正好是空白底部；zsh 收到 SIGWINCH 就在那儿重绘，
+    // 于是屏幕上出现**两个提示符中间夹 16 行空白**（真机 p3170-term.png）。
+    var lastNonEmptyRow = -1;
+    for (var i = 0; i < out.length; i++) {
+      if (out[i].getTrimmedLength(newCols) > 0) lastNonEmptyRow = i;
+    }
+    // 重放记下的行号要按前导空行裁剪量修正。
+    var cursorRow = cursorLine == null ? null : cursorLine - leadingEmpty;
+    if (cursorRow == null || cursorRow < 0 || cursorRow >= out.length) {
+      cursorRow = lastNonEmptyRow + 1;
+      cursorColumn = null;
+    }
+
     final total = buffer.lines.length;
     final scrollBack = math.max(0, total - newRows);
     final absoluteCursor =
-        (cursorLine ?? (out.length - 1)).clamp(0, math.max(0, total - 1)).toInt();
+        cursorRow.clamp(0, math.max(0, total - 1)).toInt();
     final relativeCursor =
         (absoluteCursor - scrollBack).clamp(0, newRows - 1).toInt();
     buffer.setCursor(cursorColumn ?? 0, relativeCursor);
@@ -423,19 +439,23 @@ class ReflowingTerminal extends Terminal {
     if (!ReflowDiag.enabled) return;
     final viewWidth = buffer.viewWidth;
     var nonEmpty = 0;
+    var lastNonEmpty = -1;
     final heads = <String>[];
     for (var i = 0; i < buffer.lines.length; i++) {
       final line = buffer.lines[i];
       final len = line.getTrimmedLength(viewWidth);
       if (len == 0) continue;
       nonEmpty++;
+      lastNonEmpty = i;
       if (heads.length < 24) {
         heads.add('$i:${line.getText(0, math.min(20, len)).trimRight()}');
       }
     }
     ReflowDiag.log(
       'layout viewHeight=${buffer.viewHeight} lines=${buffer.lines.length} '
-      'nonEmpty=$nonEmpty '
+      'nonEmpty=$nonEmpty cursorRow=${buffer.cursorY} cursorX=${buffer.cursorX} '
+      'lastNonEmpty=$lastNonEmpty '
+      'cursorOk=${buffer.cursorY == lastNonEmpty + 1} '
       'scrollBack=${buffer.lines.length - buffer.viewHeight} '
       'anchor=top rows=${heads.join('|')}',
     );
