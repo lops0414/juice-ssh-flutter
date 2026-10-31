@@ -234,25 +234,43 @@
 
 ---
 
-## 15. 真机验收失败记录（续，2026-10-31 上午）
+## 15. 键盘交互的正确语义（用户 2026-10-31 当场纠正，**权威**）
 
-### 缺陷 5：单击终端不再能显示/隐藏 Hacker 键盘
+> 我此前写成"单击终端 = 显示/隐藏输入法键盘"，**这是错的**，用户原话："放屁"。
 
-- 用户原话："怎么单击终端，hacker keyboard 又不能显示/隐藏了，必须测试。"
-- 期望语义（原版）：键盘隐藏时单击 → 弹出且**弹起即可打字**；键盘显示时单击 → 收起，**键位条仍留底部**；
-  每次单击 = 1 次切换（不多弹、不漏弹）。
-- 实测要求：`input tap` 交替 10 次，`dumpsys input_method` 的 `mInputShown` 必须严格
-  `false→true→false…`；每次动作 `kbdshow` 仅 1 条、`window-change` 增量 = 1、`grid==pty`；
-  弹起后 `input text "echo toggle"` 能回显。
-- 疑似根因：单击回调只 `requestFocus()`，焦点已存在时是 no-op → 不再 toggle；或为"防双弹"短路了 `show()`。
-  修法：键盘状态用**单一来源**（Shown/Hidden）驱动 `TextInput.show()/hide()`，不要多个布尔互相打补丁。
+用户给出的正确语义：
 
-### 目前五条待过项（同一版必须全过）
+1. **输入法键盘（IME）已经弹出时**：单击终端 → 切换 **Hacker 键位条的显示/隐藏**；
+   **不改变 IME 状态**（`mInputShown` 必须全程 `true`）。
+2. **IME 的弹出/隐藏，只能通过 Hacker 键位条上的键盘图标（⌨）切换**；
+3. 也就是：**点终端 ≠ 开关输入法键盘**。
+
+### 15.1 必须实测（真机 `d36b8b5d`）
+
+**场景 A：IME 已弹出，点终端 10 次交替**
+
+| 检查 | 判据 |
+|---|---|
+| IME 不受影响 | `dumpsys input_method` 的 `mInputShown` 全程 `true` |
+| 键位条交替 | `keybar visible` 严格 `true→false→true…`，共 10 次 |
+| 尺寸 | 键位条切换导致的 resize **恰好 1 个 window-change**，`grid==pty`；键位条隐藏时终端下沿铺到屏幕底部、无空条 |
+| 免点击打字 | 全程 `mServedInputConnection` 非 null，`input text` 有回显 |
+
+**场景 B：用键位条上的 ⌨ 图标 toggle IME**
+
+| 检查 | 判据 |
+|---|---|
+| 每次只切一次 | `mInputShown` 严格交替；每次动作 `kbdshow` 1 条 |
+| 弹起即可打字 | 不点屏幕，`input text "echo kbd"` 回显；`mServedInputConnection` 非 null |
+| 键位条不消失 | IME 收起后 `keybar visible=true`（键位条是 IME 的控制器，不能一起消失） |
+
+### 15.2 目前五条待过项（同一版必须全过）
 
 | # | 项 | 判据 |
 |---|---|---|
 | 1 | 内容顶部对齐 | 第一行贴顶，空白只在末尾；转屏后同样 |
-| 2 | 键位条不随键盘消失 | 键盘收起 `keybar visible=true ime=0`，终端铺到键位条上沿 |
+| 2 | 键位条不随 IME 消失 | IME 收起后 `keybar visible=true`，终端铺到键位条上沿 |
 | 3 | 免点击能打字 | `mServedInputConnection` 非 null，`input text` 回显 |
 | 4 | 转屏行连续 | `row=` 诊断非空行连续、从 0 开始；真机 20 次往返 |
-| 5 | 单击 toggle 键盘 | `mInputShown` 十次严格交替，每次 1 WC |
+| 5 | 点终端只切键位条 | 场景 A：IME 全程 shown，键位条 10 次交替 |
+
