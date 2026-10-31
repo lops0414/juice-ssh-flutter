@@ -150,6 +150,23 @@ class _TerminalPageState extends State<TerminalPage>
   int _kbShows = 0;
   int _kbHides = 0;
 
+  /// @brief 键盘/键位条动画期间用的"稳定高度"。
+  ///
+  /// 输入法高度动画期间 `LayoutBuilder` 的 `maxHeight` 每帧都在变，而 xterm 的
+  /// `TerminalView` 会在布局里按新高度 resize 缓冲并回调 `onResize` → 每帧一次
+  /// window-change。真机冷启动实测因此产生 12 次 resize
+  /// （`rows` 53→48→46→44→38→36→33→32→31→30→29→28→27，`cols` 全程 51），
+  /// 违反"一次动作 1 个 window-change"。
+  ///
+  /// 对策：连续 3 帧高度不变才更新 [stableHeightForLayout]，动画期间沿用旧值，
+  /// 终端几何保持恒定；动画结束时只应用**一次**最终高度（幂等）。
+  double? _stableHeight;
+  double? _pendingHeight;
+  int _heightSettleFrames = 0;
+
+  /// 当前可用于布局的稳定高度（null = 还没稳定过，先用实时值）。
+  double? get stableHeightForLayout => _stableHeight;
+
   /// @brief 上一次看到的会话状态，用来识别"刚连上"这个瞬间。
   ///
   /// 上一次看到的会话状态，用来识别"刚连上"这个瞬间（原版连上就自动弹输入法）。
@@ -1557,6 +1574,21 @@ class _TerminalPageState extends State<TerminalPage>
               // 视口尺寸变化（旋转屏幕、键位条切换、软键盘起落）后重新贴底。
               // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
               // 那时 xterm 才算完新的行列数。
+              // **键盘动画防抖**：输入法高度动画期间 `maxHeight` 每帧都变，而
+              // `TerminalView` 会在布局里按新高度 resize 缓冲并回调 `onResize`
+              // → 每帧一次 window-change（真机冷启动实测 12 次）。
+              // 连续 3 帧高度不变才认为动画结束。这里只用来**抑制重复的
+              // window-change**（见 `_handleTerminalResize` 的尺寸去重），
+              // 布局仍用真实高度，避免 `fitTerminalGrid` 与实际控件尺寸不一致。
+              if (constraints.maxHeight != _pendingHeight) {
+                _pendingHeight = constraints.maxHeight;
+                _heightSettleFrames = 0;
+              } else if (_heightSettleFrames < 3) {
+                _heightSettleFrames++;
+                if (_heightSettleFrames == 3) {
+                  _stableHeight = _pendingHeight;
+                }
+              }
               final size = Size(constraints.maxWidth, constraints.maxHeight);
               // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
               // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，
