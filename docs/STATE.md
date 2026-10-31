@@ -274,3 +274,39 @@
 | 4 | 转屏行连续 | `row=` 诊断非空行连续、从 0 开始；真机 20 次往返 |
 | 5 | 点终端只切键位条 | 场景 A：IME 全程 shown，键位条 10 次交替 |
 
+
+---
+
+## 16. 3175 真机验收通过记录（2026-10-31 10:08~10:16，主 agent 亲自实测）
+
+真机 `d36b8b5d`（density 640 / 360dp），构建 **3175**（`--dart-define=REFLOW_DIAG=true`），提交 `52ca18f` / `d974f91` / `d764f04`。
+
+### 16.1 安全键盘（黑图）— 根因与修法
+
+| 项 | 3172（上游 xterm） | 3175（vendored xterm） |
+|---|---|---|
+| `inputType` | `0x80091`（含 `0x90` = `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`） | **`0x1`** |
+| 当前输入法 `mCurId` | `com.oplus.securitykeyboard/.InputService` | **`com.sohu.inputmethod.sogouoem/.SogouIME`** |
+| 键盘弹起时 `screencap` | 26,289 B（全黑） | **502,734 B（终端 + 键位条 + 键盘都可见）** |
+
+根因：xterm 4.0.0 的 `custom_text_edit.dart` 把 `enableSuggestions` 写死为 `false`，Flutter 引擎把它映射成
+`TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`；ColorOS 据此判定"密码输入"，强制切自带安全键盘，而该键盘窗口带 `FLAG_SECURE` → 截屏全黑。
+修法：`third_party/xterm/`（xterm 4.0.0 原版，**仅 1 行** `false→true`）+ `dependency_overrides`。
+
+### 16.2 五条真机实测（主 agent 亲自跑）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| A1 输入法/类型 | ✅ | `mCurId=…SogouIME`、`inputType=0x1`、`mInputShown=true` |
+| A2 键盘弹起可截图 | ✅ | `.research/me-t1.png` 491KB（终端+键位条+键盘同框） |
+| A3 免点击打字 | ✅ | `input text` 后字符直接出现在提示符后（`.research/me-t2.png`） |
+| A4 键位条贴合 | ✅ | `.research/me-t3.png`：键位条两行紧贴 IME 上沿，无空条（候选栏态同） |
+| B 点终端只切键位条 | ✅ | 4 次 tap：`KEYBAR visible=false/true/false/true`，`mInputShown` 全程 true |
+| C 转屏 20 次 | ✅ | 40 条 `reflow`（每轮 2 条）全部 `intact=true`；`scrollBack=0` 20/20；`rows=0:` 20/20；`chars` 恒为 221、`nowrapHash` 恒为 1560796430 |
+
+### 16.3 转屏 20 次测试的正确姿势（踩过的坑）
+
+1. **必须先 `settings put system accelerometer_rotation 0`**，否则 `user_rotation` 不生效（前两次 0 日志的原因）；
+2. 每轮 `logcat -c` 再抓，避免 4096 行环形缓冲冲掉早期日志；
+3. 判据用 `intact=true` + `scrollBack=0` + `rows=0:` + `chars/nowrapHash` 不变；
+   不要用 `cursorOk`（该字段判据写严了，正常终端光标就停在提示符那行）。
