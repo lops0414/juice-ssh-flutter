@@ -679,21 +679,26 @@ class _TerminalPageState extends State<TerminalPage>
     }
     final a = _cellToLocal(base);
     final b = _cellToLocal(extent);
+    final cellHeight = _cellSizePx.height > 0 ? _cellSizePx.height : 12.0;
     final children = <Widget>[];
     if (a != null) children.add(_selectionHandle(a, isBase: true));
     if (b != null) children.add(_selectionHandle(b, isBase: false));
-    final ys = <double>[
-      if (a != null) a.dy,
-      if (b != null) b.dy,
-    ];
+    // 浮层**跟随选区**：水平居中于选区，优先放上方；上方放不下时放下方。
+    // 与选区留 28 的间距（> 手柄半径 + 额外可点区），所以不会挡住角标。
     final xs = <double>[
       if (a != null) a.dx,
       if (b != null) b.dx,
     ];
-    if (ys.isNotEmpty && xs.isNotEmpty) {
+    final ys = <double>[
+      if (a != null) a.dy,
+      if (b != null) b.dy + cellHeight,
+    ];
+    if (xs.isNotEmpty && ys.isNotEmpty) {
+      final centerX = (xs.reduce(math.min) + xs.reduce(math.max)) / 2;
       children.add(_selectionToolbar(
-        (xs.reduce(math.min) + xs.reduce(math.max)) / 2,
+        centerX,
         ys.reduce(math.min),
+        ys.reduce(math.max),
       ));
     }
     return Positioned.fill(
@@ -768,28 +773,40 @@ class _TerminalPageState extends State<TerminalPage>
 
   /// @brief 选区浮层：[复制] [取消]。
   ///
-  /// 优先放在选区上沿之上；上方不够高（选区贴着屏幕顶部）时放到选区下方。
-  /// 用户要求"紧凑、别用刺眼的黄色"：白色胶囊 + 深灰文字、36 高、按钮内边距收小。
-  Widget _selectionToolbar(double centerX, double anchorTop) {
-    final size = _terminalLayoutSize;
-    final width = size?.width ?? 0;
-    final height = size?.height ?? 0;
-    const toolbarH = 36.0;
-    const toolbarW = 120.0;
-    final maxLeft = math.max(8.0, width - toolbarW - 8);
-    final left = (centerX - toolbarW / 2).clamp(8.0, maxLeft);
-    final above = anchorTop > toolbarH + 16;
-    final top = above ? anchorTop - toolbarH - 10 : anchorTop + toolbarH + 10;
-    final maxTop = math.max(8.0, height - toolbarH - 8);
+  /// **跟随选区**：水平居中于选区，优先放在选区上方；上方空间不够时放到下方。
+  /// 与选区留 `gap` 的间距（大于手柄半径 + 手柄额外可点区），所以不会挡住角标，
+  /// 用户能随时拖手柄调整选区。
+  Widget _selectionToolbar(double centerX, double anchorTop, double anchorBottom) {
+    const width = 120.0;
+    const height = 36.0;
+    // 手柄半径 7 + 额外可点区 6 + 视觉留白 15 = 28，确保浮层不压住角标。
+    const gap = 28.0;
+    const margin = 8.0;
+    final terminalWidth = _terminalLayoutSize?.width ?? 0;
+    final terminalHeight = _terminalLayoutSize?.height ?? 0;
+    final maxLeft = math.max(margin, terminalWidth - width - margin);
+    final left = (centerX - width / 2).clamp(margin, maxLeft);
+    final maxTop = math.max(margin, terminalHeight - height - margin);
+    final above = anchorTop - gap - height;
+    final below = anchorBottom + gap;
+    final double top;
+    if (above >= margin) {
+      top = above;
+    } else if (below <= maxTop) {
+      top = below;
+    } else {
+      // 上下都放不下（整屏都被选中）：贴底，仍然避开选区主体之外。
+      top = maxTop;
+    }
     return Positioned(
       left: left,
-      top: top.clamp(8.0, maxTop),
+      top: top.clamp(margin, maxTop),
       child: Material(
         elevation: 4,
         color: Colors.white,
         borderRadius: BorderRadius.circular(18),
         child: SizedBox(
-          height: toolbarH,
+          height: height,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
