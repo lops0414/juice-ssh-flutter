@@ -68,6 +68,9 @@ app.*.map.json
 # **测试用 SSH 私钥**（无论如何都不应入库）
 /.research/
 
+# 真机演示录屏（单个 mp4 近 10MB，二进制入库会永久撑大仓库历史）
+/screenshots/
+
 # 原版参考 APK（第三方二进制，体积大，不入库）
 /reference/
 
