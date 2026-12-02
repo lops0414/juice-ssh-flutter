@@ -161,6 +161,52 @@ class TerminalPainter {
     }
   }
 
+  /// Paints only the background of [line] (no glyphs).
+  ///
+  /// `RenderTerminal` 需要把绘制拆成"背景 → 选区 → 文字"三遍：选区底色必须
+  /// 盖住行背景、又不能盖住文字，才能做到原版那种"红底 + 原色文字"。
+  /// 上游没有拆分版本，这里补两个只画一半的入口。
+  void paintLineBackground(
+    Canvas canvas,
+    Offset offset,
+    BufferLine line,
+  ) {
+    final cellData = CellData.empty();
+    final cellWidth = _cellSize.width;
+
+    for (var i = 0; i < line.length; i++) {
+      line.getCellData(i, cellData);
+
+      final charWidth = cellData.content >> CellContent.widthShift;
+      paintCellBackground(canvas, offset.translate(i * cellWidth, 0), cellData);
+
+      if (charWidth == 2) {
+        i++;
+      }
+    }
+  }
+
+  /// Paints only the glyphs of [line] (no cell backgrounds).
+  void paintLineForeground(
+    Canvas canvas,
+    Offset offset,
+    BufferLine line,
+  ) {
+    final cellData = CellData.empty();
+    final cellWidth = _cellSize.width;
+
+    for (var i = 0; i < line.length; i++) {
+      line.getCellData(i, cellData);
+
+      final charWidth = cellData.content >> CellContent.widthShift;
+      paintCellForeground(canvas, offset.translate(i * cellWidth, 0), cellData);
+
+      if (charWidth == 2) {
+        i++;
+      }
+    }
+  }
+
   @pragma('vm:prefer-inline')
   void paintCell(Canvas canvas, Offset offset, CellData cellData) {
     paintCellBackground(canvas, offset, cellData);

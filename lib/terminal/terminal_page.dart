@@ -209,17 +209,28 @@ class _TerminalPageState extends State<TerminalPage>
   /// @brief 额外键行是否停在功能键页。
   bool _showingFunctionKeys = false;
 
-  /// @brief 是否处于「选择起点 / 终点」的两段式复制流程。
-  bool _selectingStart = false;
-  bool _selectingEnd = false;
-
-  /// @brief 两段式选择时自己维护的选区锚点。
+  /// @brief 是否处于「文本选择」模式（长按 → 复制（从屏幕）进入）。
   ///
-  /// 本来指望 `TerminalView` 自己的长按拖动扩选，但 xterm 4.0.0 的
-  /// `TerminalView` **没有任何触摸选区手势**（`_onTapDown` 只清选区/弹键盘），
-  /// 所以"拖到起点/终点"必须由本页把像素换算成单元格后调用
-  /// `TerminalController.setSelection()`。
-  CellOffset? _copyAnchor;
+  /// 新交互（2026-12-02，用户要求"比原版先进"）：长按终端记录触点 (x,y) →
+  /// 菜单里点「复制（从屏幕）」→ 直接从 (x,y) 处出现选区（长按点所在的词），
+  /// 选区首尾各有一个圆形手柄可拖动扩展，另有一个 [复制][取消] 浮层。
+  /// 旧的"拖到起点 → 拖到终点"两段式横幅已移除。
+  bool _selectionActive = false;
+
+  /// @brief 选区锚点（长按处），缓冲绝对单元格。
+  CellOffset? _selBase;
+
+  /// @brief 选区端点（拖动手柄后变化），缓冲绝对单元格。
+  CellOffset? _selExtent;
+
+  /// @brief 长按位置（终端控件局部坐标），供「复制（从屏幕）」从这里开始选。
+  Offset? _longPressLocal;
+
+  /// @brief 手柄拖动时的累积位置（终端控件局部坐标）。
+  Offset? _dragHandleLocal;
+
+  /// @brief 正在拖动的是起点手柄（true）还是终点手柄（false）。
+  bool _draggingBase = false;
 
   /// @brief 终端控件最近一次布局的逻辑尺寸，用于像素 → 单元格换算。
   Size? _terminalLayoutSize;
@@ -481,7 +492,7 @@ class _TerminalPageState extends State<TerminalPage>
   /// 终端内边距（逻辑像素）：选择态用 `terminal:margin_selection`（原版行为）。
   double get _terminalMargin {
     final settings = SettingsController.instance;
-    final selecting = _selectingStart || _selectingEnd;
+    final selecting = _selectionActive;
     final value = selecting && settings.terminalMarginSelection > 0
         ? settings.terminalMarginSelection
         : settings.terminalMargin;
@@ -512,7 +523,8 @@ class _TerminalPageState extends State<TerminalPage>
     if (cellWidth <= 0 || cellHeight <= 0) return null;
     final firstVisible =
         lineCount > terminal.viewHeight ? lineCount - terminal.viewHeight : 0;
-    final column = ((local.dx - _terminalViewPadding.left) / cellWidth)
+    // 与 `_cellToLocal` 同一坐标系：xterm 的 x 从控件 0 开始（不含左右 padding）。
+    final column = (local.dx / cellWidth)
         .floor()
         .clamp(0, terminal.viewWidth - 1);
     final row = (firstVisible +
@@ -521,64 +533,299 @@ class _TerminalPageState extends State<TerminalPage>
     return CellOffset(column, row);
   }
 
-  /// @brief 按当前锚点 + 手指所在单元格刷新选区。
+  /// @brief 把缓冲区绝对单元格换算成终端控件内的局部坐标（单元格左上角）。
   ///
-  /// 颜色由主题的 `selection` 决定，已经改成原版的红色（`#FFF44336`）。
-  void _applyCopySelection(CellOffset? cell) {
-    if (cell == null) return;
-    final anchor = _copyAnchor ?? cell;
-    _copyAnchor = anchor;
+  /// 与 [_cellAt] 互为反函数，用于把手柄画在选区首尾单元格上。
+  Offset? _cellToLocal(CellOffset cell) {
+    final size = _terminalLayoutSize;
+    if (size == null) return null;
+    final terminal = _controller.terminal;
+    final buffer = terminal.buffer;
+    if (terminal.viewWidth <= 0 || terminal.viewHeight <= 0) return null;
+    final lineCount = buffer.lines.length;
+    if (lineCount <= 0) return null;
+    final firstVisible =
+        lineCount > terminal.viewHeight ? lineCount - terminal.viewHeight : 0;
+    final row = cell.y - firstVisible;
+    if (row < 0 || row >= terminal.viewHeight) return null;
+    final cellWidth = _cellSizePx.width > 0
+        ? _cellSizePx.width
+        : (size.width - _terminalViewPadding.horizontal) / terminal.viewWidth;
+    final cellHeight = _cellSizePx.height > 0
+        ? _cellSizePx.height
+        : (size.height - _terminalViewPadding.vertical) / terminal.viewHeight;
+    if (cellWidth <= 0 || cellHeight <= 0) return null;
+    // **x 不加左右 padding**：xterm 的 `_paintSegment`（render.dart）画选区矩形时
+    // 用的是 `start * cellSize.width`，x 坐标从控件 0 开始；padding 只参与行偏移
+    // （`_lineOffset = -scrollOffset + padding.top`）。之前这里加了
+    // `padding.left`，手柄就比红框整体右偏一个边距，用户实测"角标没精准相切于
+    // 矩形角（左下角、右下角）"。
+    return Offset(
+      cell.x * cellWidth,
+      _terminalViewPadding.top + row * cellHeight,
+    );
+  }  /// @brief 按当前 `_selBase` / `_selExtent` 刷新终端的高亮选区。
+  void _applySelection() {
+    final base = _selBase;
+    final extent = _selExtent;
+    if (base == null || extent == null) return;
     final buffer = _controller.terminal.buffer;
     _terminalController.setSelection(
-      buffer.createAnchorFromOffset(anchor),
-      buffer.createAnchorFromOffset(cell),
+      buffer.createAnchorFromOffset(base),
+      buffer.createAnchorFromOffset(extent),
     );
   }
 
-  /// @brief "Copy (from screen)" 的两段式选择流程。
+  /// @brief 进入选择模式：从长按点 (x,y) 所在的那**一整词**开始选。
   ///
-  /// 原版先进入选择模式并提示「拖到选区起点」，再提示「拖到选区终点」，
-  /// 期间终端边距会放宽到 `terminal:margin_selection` 以便选到边缘字符。
-  void _beginScreenCopy() {
+  /// 用户要求的新交互（比原版先进，不跟原版两段式）：长按终端 → 菜单点
+  /// 「复制（从屏幕）」→ 直接从触点处长出选区，首尾各一个圆形手柄可拖动扩展，
+  /// 上方浮层有 [复制][取消]。
+  ///
+  /// [local] 是长按点相对终端控件的坐标。
+  ///
+  /// 两种兜底（用户明确要求）：
+  /// * 触点落在**空白处**（该行该列没有字符）→ 默认选中缓冲区**最后一个字符**；
+  /// * 完全没有坐标 → 同上（选最后一个字符），而不是整屏。
+  void _beginScreenCopy(Offset? local) {
+    final at = local ?? _longPressLocal;
+    final cell = at == null ? null : _cellAt(at);
+    final buffer = _controller.terminal.buffer;
+    final viewWidth = _controller.terminal.viewWidth;
+    // 触点是否落在"有内容"的位置：该行有效长度覆盖到这一列才算。
+    var onContent = false;
+    if (cell != null && cell.y >= 0 && cell.y < buffer.lines.length) {
+      final len = buffer.lines[cell.y].getTrimmedLength(viewWidth);
+      onContent = cell.x < len;
+    }
+    CellOffset base;
+    CellOffset extent;
+    if (cell == null || !onContent) {
+      // 空白处：选缓冲区最后一个字符（从下往上找第一条有内容的行）。
+      final last = _lastContentCell();
+      if (last == null) {
+        // 缓冲区是空的：直接退出，别进入一个没有内容的选择态。
+        setState(() => _selectionActive = false);
+        return;
+      }
+      base = last;
+      extent = CellOffset(
+        (last.x + 1).clamp(0, math.max(0, viewWidth)),
+        last.y,
+      );
+    } else {
+      // 有内容处：按词边界选整词（Android 文本选择的习惯）。
+      final word = buffer.getWordBoundary(cell);
+      if (word != null &&
+          word.begin.y == word.end.y &&
+          word.end.x > word.begin.x) {
+        base = word.begin;
+        extent = word.end;
+      } else {
+        base = cell;
+        extent = CellOffset(
+          math.min(cell.x + 1, math.max(0, viewWidth - 1)),
+          cell.y,
+        );
+      }
+    }
     setState(() {
-      _selectingStart = true;
-      _selectingEnd = false;
+      _selectionActive = true;
+      _selBase = base;
+      _selExtent = extent;
+      _dragHandleLocal = null;
     });
-    _copyAnchor = null;
+    _applySelection();
+  }
+
+  /// @brief 缓冲区里最后一个有内容的单元格（没有内容时返回 null）。
+  CellOffset? _lastContentCell() {
+    final buffer = _controller.terminal.buffer;
+    final viewWidth = _controller.terminal.viewWidth;
+    for (var y = buffer.lines.length - 1; y >= 0; y--) {
+      final len = buffer.lines[y].getTrimmedLength(viewWidth);
+      if (len > 0) return CellOffset(len - 1, y);
+    }
+    return null;
+  }
+
+  /// @brief 结束选择（复制完成 / 点取消）：收起手柄与浮层、清掉高亮。
+  void _endSelection() {
+    setState(() {
+      _selectionActive = false;
+      _selBase = null;
+      _selExtent = null;
+      _dragHandleLocal = null;
+    });
     _terminalController.clearSelection();
   }
 
-  /// @brief 推进两段式选择：起点 → 终点 → 复制并收起选区。
-  void _advanceScreenCopy() {
-    if (_selectingStart) {
-      setState(() {
-        _selectingStart = false;
-        _selectingEnd = true;
-      });
-      return;
-    }
-    if (_selectingEnd) {
-      // 先取出文本，再**收起选区**：原版复制完成后即退出选择模式，选区高亮消失
-      // （用户实测"选择完成应该重置选择状态，完成复制"）。
-      final text = _fromScreen;
-      setState(() {
-        _selectingStart = false;
-        _selectingEnd = false;
-      });
-      _terminalController.clearSelection();
-      _copyAnchor = null;
-      _copyToClipboard(text);
-    }
+  /// @brief 复制当前选区并结束选择。
+  void _copySelection() {
+    final text = _fromScreen;
+    _endSelection();
+    _copyToClipboard(text);
   }
 
-  /// @brief 取消两段式选择：清掉选择标志、锚点与选区高亮。
-  void _cancelScreenCopy() {
-    setState(() {
-      _selectingStart = false;
-      _selectingEnd = false;
-    });
-    _copyAnchor = null;
-    _terminalController.clearSelection();
+  /// @brief 选择态覆盖层：选区首尾两个圆形手柄 + [复制][取消] 浮层。
+  ///
+  /// 坐标全部是终端控件局部坐标（与 `_cellToLocal` 同一套口径），所以直接铺在
+  /// `_buildTerminal` 的 Stack 顶层即可。
+  Widget _buildSelectionOverlay() {
+    final base = _selBase;
+    final extent = _selExtent;
+    if (!_selectionActive || base == null || extent == null) {
+      return Positioned.fill(child: IgnorePointer(child: Container()));
+    }
+    final a = _cellToLocal(base);
+    final b = _cellToLocal(extent);
+    final children = <Widget>[];
+    if (a != null) children.add(_selectionHandle(a, isBase: true));
+    if (b != null) children.add(_selectionHandle(b, isBase: false));
+    final ys = <double>[
+      if (a != null) a.dy,
+      if (b != null) b.dy,
+    ];
+    final xs = <double>[
+      if (a != null) a.dx,
+      if (b != null) b.dx,
+    ];
+    if (ys.isNotEmpty && xs.isNotEmpty) {
+      children.add(_selectionToolbar(
+        (xs.reduce(math.min) + xs.reduce(math.max)) / 2,
+        ys.reduce(math.min),
+      ));
+    }
+    return Positioned.fill(
+      // 覆盖层本身不吃触摸，只有手柄和按钮吃 —— 否则会挡住终端的滚动/点击。
+      child: Stack(clipBehavior: Clip.none, children: children),
+    );
+  }
+
+  /// @brief 一个选区手柄（圆形小角标）。
+  ///
+  /// 位置按用户要求：
+  /// * 起点手柄**与选区矩形的左上角相切**（圆心在角点左上方）；
+  /// * 终点手柄**与选区矩形的右下角相切**（圆心在角点右下方）。
+  /// 这样圆只切到角、不压在红色矩形上，不会挡住选区里的文字。
+  ///
+  /// [at] 对起点是首字符左上角，对终点是 `extent`（排他位置）的左上角，
+  /// 也就是选中区右边界所在列。
+  Widget _selectionHandle(Offset at, {required bool isBase}) {
+    final cellHeight = _cellSizePx.height > 0 ? _cellSizePx.height : 12.0;
+    const r = 7.0;
+    final center = isBase
+        ? Offset(at.dx - r, at.dy - r)
+        : Offset(at.dx + r, at.dy + cellHeight + r);
+    // 圆点中心落在 center：padding 6 是给手指的额外可点区域，定位要扣掉。
+    const hitPadding = 6.0;
+    return Positioned(
+      left: center.dx - r - hitPadding,
+      top: center.dy - r - hitPadding,
+      // 手柄本身就是可拖区域，外扩 6 给手指留余量（不改变视觉大小）。
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanStart: (_) {
+          _draggingBase = isBase;
+          _dragHandleLocal = at;
+        },
+        onPanUpdate: (details) {
+          final next = (_dragHandleLocal ?? at) + details.delta;
+          _dragHandleLocal = next;
+          final cellOffset = _cellAt(next);
+          if (cellOffset == null) return;
+          setState(() {
+            if (_draggingBase) {
+              _selBase = cellOffset;
+            } else {
+              _selExtent = cellOffset;
+            }
+          });
+          _applySelection();
+        },
+        child: Padding(
+          padding: const EdgeInsets.all(hitPadding),
+          child: Container(
+            width: r * 2,
+            height: r * 2,
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E88E5),
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 1.5),
+              boxShadow: const <BoxShadow>[
+                BoxShadow(
+                  color: Color(0x33000000),
+                  blurRadius: 3,
+                  offset: Offset(0, 1),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// @brief 选区浮层：[复制] [取消]。
+  ///
+  /// 优先放在选区上沿之上；上方不够高（选区贴着屏幕顶部）时放到选区下方。
+  /// 用户要求"紧凑、别用刺眼的黄色"：白色胶囊 + 深灰文字、36 高、按钮内边距收小。
+  Widget _selectionToolbar(double centerX, double anchorTop) {
+    final size = _terminalLayoutSize;
+    final width = size?.width ?? 0;
+    final height = size?.height ?? 0;
+    const toolbarH = 36.0;
+    const toolbarW = 120.0;
+    final maxLeft = math.max(8.0, width - toolbarW - 8);
+    final left = (centerX - toolbarW / 2).clamp(8.0, maxLeft);
+    final above = anchorTop > toolbarH + 16;
+    final top = above ? anchorTop - toolbarH - 10 : anchorTop + toolbarH + 10;
+    final maxTop = math.max(8.0, height - toolbarH - 8);
+    return Positioned(
+      left: left,
+      top: top.clamp(8.0, maxTop),
+      child: Material(
+        elevation: 4,
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        child: SizedBox(
+          height: toolbarH,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _selectionAction(context.s('copy'), _copySelection),
+              Container(
+                width: 1,
+                height: 18,
+                color: const Color(0xFFE0E0E0),
+              ),
+              _selectionAction(context.s('cancel'), _endSelection),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// @brief 浮层里的一个紧凑按钮（深灰文字，无 Material 默认大内边距）。
+  Widget _selectionAction(String label, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child: Center(
+          child: Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFF333333),
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   // ---------------------------------------------------------- 键盘 --
@@ -910,7 +1157,7 @@ class _TerminalPageState extends State<TerminalPage>
   ///
   /// 第 31 轮把这 8 项补齐之后，ActionBar 上那个当初作为可达性兜底的溢出按钮
   /// 已删除，终端页的 chrome 与原版一致（原版终端页只有长按菜单，没有溢出菜单）。
-  Future<void> _showTerminalMenu({Offset? at}) async {
+  Future<void> _showTerminalMenu({Offset? at, Offset? local}) async {
     _contextMenuOpen = true;
     final action = await _showContextMenu(at);
     _contextMenuOpen = false;
@@ -919,7 +1166,8 @@ class _TerminalPageState extends State<TerminalPage>
 
     switch (action) {
       case 'copy_screen':
-        _beginScreenCopy();
+        // 从长按点 (x,y) 处直接长出选区（新交互，见 `_beginScreenCopy`）。
+        _beginScreenCopy(local);
       case 'copy_session':
         await _copyToClipboard(_wholeSession);
       case 'paste':
@@ -1248,9 +1496,6 @@ class _TerminalPageState extends State<TerminalPage>
                   ),
                 ),
                 if (position == 1 && _popupKeyboardVisible && !_connectingNow) _buildKeyRow(),
-                // 选择提示条在**快捷键盘的底端**（屏幕最下方），与原版一致。
-                // 此前它挂在 Column 最前面，跑到了屏幕顶端（用户报的第 1 条）。
-                if (_selectingStart || _selectingEnd) _buildSelectionBanner(),
               ],
             ),
             // 教程层盖在终端之上（原版把它 addView 到根布局并 bringChildToFront，
@@ -1259,44 +1504,6 @@ class _TerminalPageState extends State<TerminalPage>
               Positioned.fill(
                 child: _TerminalTutorial(onDismiss: _dismissTutorial),
               ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// @brief 两段式选择提示条。起点用红色、终点用绿色，均取原版颜色资源。
-  Widget _buildSelectionBanner() {
-    final s = context.s;
-    return GestureDetector(
-      onTap: _advanceScreenCopy,
-      child: Container(
-        width: double.infinity,
-        color: _selectingEnd
-            ? JuiceFixedColors.copyInstructionsEndSelection
-            : JuiceFixedColors.copyInstructionsStartSelection,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                _selectingEnd
-                    ? s('copy_instructions_end_selection')
-                    : s('copy_instructions_start_selection'),
-                style: const TextStyle(
-                  color: JuiceFixedColors.copyInstructionsText,
-                ),
-              ),
-            ),
-            TextButton(
-              onPressed: _cancelScreenCopy,
-              child: Text(
-                s('cancel'),
-                style: const TextStyle(
-                  color: JuiceFixedColors.copyInstructionsText,
-                ),
-              ),
-            ),
           ],
         ),
       ),
@@ -1369,17 +1576,14 @@ class _TerminalPageState extends State<TerminalPage>
   /// @brief 指针按下：记录长按/滑动起点，并排队 500ms 后的长按菜单回调。
   void _onTerminalPointerDown(PointerDownEvent event) {
     _longPressOrigin = event.position;
+    _longPressLocal = event.localPosition;
     _swipeStart = event.position;
     _swipeStartAt = event.timeStamp;
     _pressStartedAt = DateTime.now();
-    // 两段式选择期间不弹上下文菜单：把长按/拖动让给 `TerminalView` 自己的选区识别。
-    // 否则用户按提示"拖到选区起点"时只会反复弹出菜单，永远选不中（用户报的第 5 条）。
-    if (_selectingStart || _selectingEnd) {
-      // 只让已排队的长按回调作废，**保留** `_longPressOrigin`：抬起时要靠它区分
-      // "轻点（推进选区阶段）"与"拖动（设置选区终点）"。
+    // 选择态不弹上下文菜单：把长按/拖动让给选区（手柄拖动或直接拖终端扩展选区）。
+    if (_selectionActive) {
       _longPressToken++;
-      // 按下即定锚点并先选出按下处那个单元格：原版按下时光标处就是红色。
-      _applyCopySelection(_cellAt(event.localPosition));
+      _dragHandleLocal = event.localPosition;
       return;
     }
     final token = ++_longPressToken;
@@ -1391,7 +1595,7 @@ class _TerminalPageState extends State<TerminalPage>
       _longPressOrigin = null;
       // 长按期间别让这次按压把软键盘顶出来。
       _terminalFocus.unfocus();
-      _showTerminalMenu(at: at);
+      _showTerminalMenu(at: at, local: _longPressLocal);
     });
   }
 
@@ -1409,9 +1613,14 @@ class _TerminalPageState extends State<TerminalPage>
     if (origin != null && (event.position - origin).distance > _longPressSlop) {
       _cancelLongPress();
     }
-    if (_selectingStart || _selectingEnd) {
-      // 拖动即扩展选区（原版提示的"拖到起点 / 终点"）。
-      _applyCopySelection(_cellAt(event.localPosition));
+    if (_selectionActive) {
+      // 手指直接在终端上拖动 = 拖终点手柄，扩展选区（与拖手柄同效）。
+      _dragHandleLocal = event.localPosition;
+      final cell = _cellAt(event.localPosition);
+      if (cell != null) {
+        setState(() => _selExtent = cell);
+        _applySelection();
+      }
     }
     // 直接量观测：拖动期间滚动偏移是否变化。此前两次 A/B 都用"整屏像素差异"
     // 做判据、两次都不成立（第 279 轮实验无效、第 280 轮两组 2.27% 无区别），
@@ -1435,8 +1644,7 @@ class _TerminalPageState extends State<TerminalPage>
     // （`sendMouseEventCode` 里就是 code 加 32；列/行取手指所在单元格，与它取
     // MotionEvent 坐标同义）。远端程序据此滚自己的视图，而回滚缓冲不动 —— 这正是
     // "交互命令里不滚历史、但滑动仍有反应"的原版手感。
-    if (!_selectingStart &&
-        !_selectingEnd &&
+    if (!_selectionActive &&
         _controller.terminal.mouseMode != MouseMode.none &&
         event.delta.dy != 0) {
       final size = _terminalLayoutSize;
@@ -1494,22 +1702,16 @@ class _TerminalPageState extends State<TerminalPage>
     }());
   }
 
-  /// @brief 指针抬起：选择中点按推进，否则轻点切键位条 / 判水平滑动。
+  /// @brief 指针抬起：选择态交给手柄/浮层处理，否则轻点切键位条 / 判水平滑动。
   void _onTerminalPointerUp(PointerUpEvent event) {
     final origin = _longPressOrigin;
     final elapsed = _pressElapsed;
-    final selecting = _selectingStart || _selectingEnd;
     _cancelLongPress();
     _pressStartedAt = null;
-    if (selecting) {
+    if (_selectionActive) {
+      // 选择态抬手不自动复制：复制/取消都在浮层按钮上（用户要求的新交互）。
       _swipeStart = null;
       _swipeStartAt = null;
-      // 轻点 = 推进两段式选择（起点 → 终点 → 复制）；拖动则只更新选区终点，
-      // 由用户再点一次（终端或提示条）确认。
-      // 此前只有提示条本身可点，终端区域点了毫无反应 —— 这就是"怎么都选不中"的原因。
-      if (origin == null || (event.position - origin).distance <= _longPressSlop) {
-        _advanceScreenCopy();
-      }
       return;
     }
     // 轻点终端 = 弹出键盘开关（原版教程："点击终端以显示弹出键盘"）。
@@ -1633,7 +1835,7 @@ class _TerminalPageState extends State<TerminalPage>
   Widget _buildTerminal() {
     final settings = SettingsController.instance;
     // 选择过程中把边距放宽到 `terminal:margin_selection`，便于选到边缘字符。
-    final selecting = _selectingStart || _selectingEnd;
+    final selecting = _selectionActive;
     final margin = selecting && settings.terminalMarginSelection > 0
         ? settings.terminalMarginSelection
         : settings.terminalMargin;
@@ -1798,6 +2000,7 @@ class _TerminalPageState extends State<TerminalPage>
             },
           ),
         ),
+        if (_selectionActive) _buildSelectionOverlay(),
         if (_controller.state == TerminalSessionState.closed)
           Positioned(
             left: 0,

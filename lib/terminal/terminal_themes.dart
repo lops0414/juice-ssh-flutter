@@ -101,12 +101,14 @@ class JuiceTerminalThemes {
     return TerminalTheme(
       cursor: foreground,
       // 选中区高亮 = 原版 `@color/copy_instructions_start_selection_background`
-      // = `#F44336`（红）。此前这里是前景色 30% 透明度，暗色主题下几乎看不出来 ——
-      // 用户实测"用'复制从屏幕'选开头和结尾时没有颜色区分提示反馈"。
-      // 半透明红作**底色**：用户实测"复制（从屏幕）选中时红色把文字全部覆盖，
-      // 看不见内容" —— 之前是不透明 `0xFFF44336`，选区里的字直接被盖掉。
-      // 40% 透明度让被选文字仍可读（原版也是底色高亮而不是蒙层）。
-      selection: const Color(0x66F44336),
+      // = `#F44336`（纯红）。
+      //
+      // 必须是**不透明**红：之前用 `0x66F44336`（40% 透明）是因为 xterm 把选区
+      // 画在文字**之后**，不透明红会把字整块盖住，只好退成半透明让字透出来 ——
+      // 结果选区里的字发灰、和原版"红底白字"差距明显（用户实测截图对比）。
+      // 现在 `third_party/xterm` 的 `render.dart` 已把选区背景改到文字**之前**画，
+      // 所以这里恢复纯红：底色红、文字保持主题前景色，与原版一致。
+      selection: const Color(0xFFF44336),
       foreground: foreground,
       background: surfaceOverlay <= 0
           ? background
