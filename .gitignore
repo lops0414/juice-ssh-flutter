@@ -77,3 +77,6 @@ app.*.map.json
 # 临时文件
 *.tmp
 android/build/
+
+# 本地 AI 会话草稿目录（坚决不入库，只存在于本机）
+/.workbuddy/
