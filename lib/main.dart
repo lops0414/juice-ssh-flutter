@@ -15,7 +15,8 @@ import 'debug/diag_probe.dart';
 /// @brief 诊断构建强制开启语义树时持有的句柄。
 ///
 /// `ensureSemantics()` 返回的句柄一旦被释放，引擎就会停止构建语义树；
-/// 所以必须留一个全局引用，让它活到进程结束。
+/// 所以必须留一个全局引用，让它活到进程结束（只在诊断构建里赋值）。
+// ignore: unused_element
 SemanticsHandle? _semanticsHandle;
 
 /// @brief 应用入口。
@@ -91,7 +92,9 @@ class _JuiceBootstrapState extends State<JuiceBootstrap> {
     // 而不是三者之和。
     final loaded = await Future.wait<Object>([
       SettingsController.load(database),
-      AppResources.load(),
+      AppResources.load(
+        locale: WidgetsBinding.instance.platformDispatcher.locale,
+      ),
       JuiceStrings.load(WidgetsBinding.instance.platformDispatcher.locale),
     ]);
 

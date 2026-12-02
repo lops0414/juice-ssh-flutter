@@ -80,3 +80,6 @@ android/build/
 
 # 本地 AI 会话草稿目录（坚决不入库，只存在于本机）
 /.workbuddy/
+
+# tools/ui_dump.py 的临时 dump（每次运行重新生成）
+/ui_dump.xml

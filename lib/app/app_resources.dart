@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show Locale;
 
 import 'package:flutter/services.dart';
 
@@ -9,6 +10,11 @@ import 'package:flutter/services.dart';
 /// * `res/values/colors.xml` —— 全部颜色（引用已解析成 `#AARRGGBB`）
 /// * `res/values/dimens.xml` —— 全部尺寸
 /// * `assets/data/apk_manifest.json` —— 版本号等元信息
+///
+/// 中文界面下额外合并 `assets/data/arrays_zh.json`：原版只有
+/// `values/arrays.xml`（英文），`values-zh-rCN` 里**没有 arrays.xml**，
+/// 所以原版中文界面的下拉选项也是英文。这里补一份中文覆盖表，
+/// 只覆盖用户可见的枚举名（配色方案名、字体名等专有名词保持原样）。
 class AppResources {
   /// @brief 私有构造，只允许经 [load] 建实例。
   AppResources._({
@@ -40,8 +46,16 @@ class AppResources {
   }
 
   /// @brief 从 assets 读取四份资源表，并缓存为单例。
-  static Future<AppResources> load() async {
-    final arrays = await _readStringListMap('assets/data/arrays.json');
+  ///
+  /// [locale] 为中文时把 `assets/data/arrays_zh.json` 合并进英文数组表
+  /// （按数组名整体覆盖，取值数组 `*_values` 不动）。
+  static Future<AppResources> load({Locale? locale}) async {
+    var arrays = await _readStringListMap('assets/data/arrays.json');
+    final language = (locale?.languageCode ?? '').toLowerCase();
+    if (language == 'zh') {
+      final zh = await _readStringListMap('assets/data/arrays_zh.json');
+      arrays = {...arrays, ...zh};
+    }
     final colors = await _readStringMap('assets/data/colors.json');
     final dimens = await _readStringMap('assets/data/dimens.json');
     final manifest = json.decode(

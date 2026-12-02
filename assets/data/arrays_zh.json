@@ -1,0 +1,25 @@
+{
+  "dark_theme_names": ["自动（跟随系统）", "浅色", "深色"],
+  "terminal_alt_behaviour_names": ["默认", "Alt 键发送 ESC"],
+  "terminal_bell_mode_names": ["禁用", "设备振动", "显示通知"],
+  "terminal_horizontal_swipe_mode_names": [
+    "Irssi 上一个/下一个窗口",
+    "WeeChat 上一个/下一个窗口",
+    "Tmux 上一个/下一个窗口",
+    "Screen 上一个/下一个窗口",
+    "禁用"
+  ],
+  "terminal_keyboard_position_names": ["终端上方", "终端下方", "禁用"],
+  "terminal_theme_names": [
+    "深色",
+    "浅色",
+    "Solarized 深色",
+    "Solarized 浅色",
+    "80 年代黑客",
+    "Monokai",
+    "虎橙",
+    "虎黑",
+    "Bifrost"
+  ],
+  "widget_update_frequencies_names": ["每小时", "每天", "每周", "每月"]
+}
