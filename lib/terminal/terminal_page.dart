@@ -631,8 +631,8 @@ class _TerminalPageState extends State<TerminalPage>
     }
     setState(() {
       _selectionActive = true;
-      _selBase = base;
-      _selExtent = extent;
+      _selBase = _clampCellToContent(base);
+      _selExtent = _clampCellToContent(extent);
       _dragHandleLocal = null;
     });
     _applySelection();
@@ -647,6 +647,40 @@ class _TerminalPageState extends State<TerminalPage>
       if (len > 0) return CellOffset(len - 1, y);
     }
     return null;
+  }
+
+  /// @brief 把目标单元格夹到"有内容的范围"里。
+  ///
+  /// 真机反馈：把终点手柄拖到内容下方，选区会一路红到屏幕底部（整片空行），
+  /// 视觉上像"选区超出内容区域"。这里把行吸附到最近的非空行、列夹到该行
+  /// 有效长度内（`x == len` 表示行尾的排他位置，允许选到行末）。
+  CellOffset _clampCellToContent(CellOffset cell) {
+    final buffer = _controller.terminal.buffer;
+    final viewWidth = _controller.terminal.viewWidth;
+    final lines = buffer.lines;
+    if (lines.length == 0) return cell;
+    var y = cell.y.clamp(0, lines.length - 1);
+    if (lines[y].getTrimmedLength(viewWidth) == 0) {
+      int? nearest;
+      for (var d = 1; d < lines.length; d++) {
+        final up = y - d;
+        final down = y + d;
+        if (up >= 0 && lines[up].getTrimmedLength(viewWidth) > 0) {
+          nearest = up;
+          break;
+        }
+        if (down < lines.length &&
+            lines[down].getTrimmedLength(viewWidth) > 0) {
+          nearest = down;
+          break;
+        }
+      }
+      if (nearest == null) return cell;
+      y = nearest;
+    }
+    final len = lines[y].getTrimmedLength(viewWidth);
+    final x = cell.x.clamp(0, len);
+    return CellOffset(x, y);
   }
 
   /// @brief 结束选择（复制完成 / 点取消）：收起手柄与浮层、清掉高亮。
@@ -739,11 +773,12 @@ class _TerminalPageState extends State<TerminalPage>
           _dragHandleLocal = next;
           final cellOffset = _cellAt(next);
           if (cellOffset == null) return;
+          final clamped = _clampCellToContent(cellOffset);
           setState(() {
             if (_draggingBase) {
-              _selBase = cellOffset;
+              _selBase = clamped;
             } else {
-              _selExtent = cellOffset;
+              _selExtent = clamped;
             }
           });
           _applySelection();
@@ -1354,6 +1389,11 @@ class _TerminalPageState extends State<TerminalPage>
   /// 否 —— 断开连接；
   /// 取消 —— 什么都不做。
   Future<void> _handleBackPressed() async {
+    // 选区模式是**模态**的：返回键先退出选区，不弹"后台运行"对话框。
+    if (_selectionActive) {
+      _endSelection();
+      return;
+    }
     final s = context.s;
     final choice = await showDialog<String>(
       context: context,
@@ -1529,16 +1569,22 @@ class _TerminalPageState extends State<TerminalPage>
 
   /// @brief 构建 70dp 额外键行（`HackerKeyboard`），底色取终端配色。
   Widget _buildKeyRow() {
-    return ColoredBox(
-      color: _controller.keyBarBackground,
-      child: HackerKeyboard(
-        onKeyTag: _onKeyTag,
-        showingFunctionKeys: _showingFunctionKeys,
-        ctrlArmed: _controller.ctrlArmed,
-        altArmed: _controller.altArmed,
-        foreground: _controller.theme.foreground,
-        onToggleFunctionKeys: () =>
-            setState(() => _showingFunctionKeys = !_showingFunctionKeys),
+    return IgnorePointer(
+      // 选区模式下键位条**整体失效**：用户正在拖手柄/点浮层，误触 ⌨ 会收掉
+      // 输入法、误触 Fn 会翻页、误触 Tab 会往远端发字符，都会打断选区操作
+      // （用户实测反馈："进入复制选区功能，应该拦截其它操作"）。
+      ignoring: _selectionActive,
+      child: ColoredBox(
+        color: _controller.keyBarBackground,
+        child: HackerKeyboard(
+          onKeyTag: _onKeyTag,
+          showingFunctionKeys: _showingFunctionKeys,
+          ctrlArmed: _controller.ctrlArmed,
+          altArmed: _controller.altArmed,
+          foreground: _controller.theme.foreground,
+          onToggleFunctionKeys: () =>
+              setState(() => _showingFunctionKeys = !_showingFunctionKeys),
+        ),
       ),
     );
   }
@@ -1635,7 +1681,7 @@ class _TerminalPageState extends State<TerminalPage>
       _dragHandleLocal = event.localPosition;
       final cell = _cellAt(event.localPosition);
       if (cell != null) {
-        setState(() => _selExtent = cell);
+        setState(() => _selExtent = _clampCellToContent(cell));
         _applySelection();
       }
     }
@@ -1938,7 +1984,13 @@ class _TerminalPageState extends State<TerminalPage>
                 onPointerMove: _onTerminalPointerMove,
                 onPointerUp: _onTerminalPointerUp,
                 onPointerCancel: _onTerminalPointerCancel,
-                child: MediaQuery.removePadding(
+                // 选区模式是**模态**的：终端本体（点击、滚动、长按菜单、输入法焦点）
+                // 全部失效，只留下手柄和浮层可交互；指针事件仍由上面的 `Listener`
+                // 收（用于拖终端扩展选区），所以这里 `behavior` 设为 opaque。
+                behavior: HitTestBehavior.opaque,
+                child: IgnorePointer(
+                  ignoring: _selectionActive,
+                  child: MediaQuery.removePadding(
                   // xterm 的 `TerminalView` 把 `MediaQuery.of(context).padding`
                   // 直接当成**终端内容**的内边距（xterm 4.0.0
                   // `lib/src/terminal_view.dart:230` → `RenderTerminal.padding`）。
@@ -2012,6 +2064,7 @@ class _TerminalPageState extends State<TerminalPage>
                       simulateScroll: false,
                     ),
                   ),
+                ),
                 ),
               );
             },
