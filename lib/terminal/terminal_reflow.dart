@@ -2,7 +2,15 @@ import 'dart:math' as math;
 
 import 'package:xterm/xterm.dart';
 
+import 'pty_trace.dart';
 import 'reflow_diag.dart';
+
+/// @brief 是否需要做"逐字符不变"的度量。
+///
+/// 两个诊断开关任一开启都算：`REFLOW_DIAG` 打转屏验收用的那一套，
+/// `PTY_TRACE` 打 zsh 补全丢内容用的那一套，后者同样需要 chars/hash
+/// 才能判断"是内容真丢还是只是没画出来"。
+const bool _measure = ReflowDiag.enabled || PtyTrace.enabled;
 
 /// @brief 重排前的缓冲快照（**只存引用，不复制 cell 数据**）。
 ///
@@ -86,7 +94,7 @@ class TerminalReflow {
     final wrapped = <bool>[];
     // 字符统计只在诊断构建里做：万行缓冲拼一次整文本是毫秒级开销，
     // 正常发版不需要它。
-    final text = ReflowDiag.enabled ? StringBuffer() : null;
+    final text = _measure ? StringBuffer() : null;
 
     for (var i = 0; i < count; i++) {
       final line = buffer.lines[i];
@@ -116,8 +124,8 @@ class TerminalReflow {
       cols: cols,
       rows: buffer.viewHeight,
       cursorOffset: offset,
-      chars: ReflowDiag.enabled ? ReflowDiag.nowrapChars(plain) : 0,
-      nowrapHash: ReflowDiag.enabled ? ReflowDiag.nowrapHash(plain) : 0,
+      chars: _measure ? ReflowDiag.nowrapChars(plain) : 0,
+      nowrapHash: _measure ? ReflowDiag.nowrapHash(plain) : 0,
       hasSelection: false,
     );
   }
@@ -233,6 +241,21 @@ class TerminalReflow {
       out.add(BufferLine(newCols));
     }
 
+    // **高度变化一律"贴底"**：屏幕 = 缓冲区最后 `viewHeight` 行（`buffer.dart:83`），
+    // 变高时视口起点自然上移、顶部露出更多历史内容、底部补空白。
+    //
+    // 这正是原版 `UnicodeTranscript.resize` 的语义：屏幕变高 N 行时
+    // `mScreenFirstRow -= N`（取模回绕），`mActiveTranscriptRows += N`
+    // 并以下限 0 收敛 —— 视觉上就是"内容整体下移 N 行、顶部露出 N 行历史、
+    // 底部多出 N 行空白"，也就是真终端的贴底行为。项目验收口径同样写着
+    // "内容顶部对齐，第一行贴顶，空白只在末尾"（docs/STATE.md）。
+    //
+    // 曾经试过相反的"视觉锚点"（补空行把视口起点钉死，让屏幕内容一行不挪）：
+    // 虽然能保证 zsh 的屏幕行号不变，但用户实测验收不通过 —— 收键盘后内容停在
+    // 滚动位置，必须手动往上滑才能看到 MOTD 前半，用户原话："应该自己落回原始
+    // 位置，必须和原版标答效果一致"。所以这里**不补锚点行**。
+    const keepBottom = 0;
+
     buffer.lines.clear();
     buffer.lines.pushAll(out);
     line.dispose();
@@ -261,16 +284,17 @@ class TerminalReflow {
         (absoluteCursor - scrollBack).clamp(0, newRows - 1).toInt();
     buffer.setCursor(cursorColumn ?? 0, relativeCursor);
 
-    final text = ReflowDiag.enabled ? buffer.getText() : '';
+    final text = _measure ? buffer.getText() : '';
     return TerminalReflowStats(
       oldCols: snapshot.cols,
       newCols: newCols,
       logicalLines: logicalLines,
       physicalLines: total,
-      chars: ReflowDiag.enabled ? ReflowDiag.nowrapChars(text) : 0,
-      nowrapHash: ReflowDiag.enabled ? ReflowDiag.nowrapHash(text) : 0,
+      chars: _measure ? ReflowDiag.nowrapChars(text) : 0,
+      nowrapHash: _measure ? ReflowDiag.nowrapHash(text) : 0,
       beforeChars: snapshot.chars,
       beforeHash: snapshot.nowrapHash,
+      bottomPad: keepBottom,
     );
   }
 }
@@ -287,6 +311,7 @@ class TerminalReflowStats {
     required this.nowrapHash,
     required this.beforeChars,
     required this.beforeHash,
+    this.bottomPad = 0,
   });
 
   /// @brief 重排前列数。
@@ -315,6 +340,12 @@ class TerminalReflowStats {
 
   /// @brief 内容是否逐字符保持不变（chars 与 nowrapHash 同时相等）。
   bool get intact => chars == beforeChars && nowrapHash == beforeHash;
+
+  /// @brief 这次重建在末尾补了几行"视觉锚点"空行（纯高度变高时 > 0）。
+  ///
+  /// 页面层裁末尾空行时必须把这段留着，否则锚点刚补上就被裁掉
+  /// （`terminal_page._trimTrailingBlankLines`）。
+  final int bottomPad;
 }
 
 /// @brief 带自研 reflow 的 [Terminal]。
@@ -361,6 +392,32 @@ class ReflowingTerminal extends Terminal {
   /// @brief 重排累计次数（打点用）。
   int reflowCount = 0;
 
+  /// @brief 上一次重建在末尾补的"视觉锚点"空行数（纯高度变高时 > 0）。
+  ///
+  /// 页面层裁末尾空行时要按它留出这段，否则等于把锚点裁掉
+  /// （见 `TerminalReflowStats.bottomPad`）。
+  int lastBottomPad = 0;
+
+  /// @brief 宽度变化（转屏）后是否给页面层发了一张"允许裁一次尾部空行"的许可。
+  ///
+  /// 为什么必须限定在宽度变化：裁掉缓冲区末尾的空行会让视口起点**前移**
+  /// （[xterm 视口 = 最后 viewHeight 行](`buffer.dart:83`)），屏幕上的内容整体
+  /// 上移若干行。远端（zsh）仍按它自己记的行号做绝对定位与 `ESC[J`，于是擦在
+  /// 真实内容上 —— 真机复现：Tab 补全菜单 → Esc → 立刻收键盘，MOTD 被擦掉
+  /// 一半，日志里就是 `trimmed=12` 紧跟一次 `scrollBack 12 → 0`。
+  ///
+  /// 转屏（列数变化）是唯一安全的时机：zsh 收到 SIGWINCH 会整屏重排重绘，
+  /// 我们这边也必须把上一尺寸的残留行清掉（否则首行被顶出屏幕）。
+  /// 纯高度变化（键盘起落）与远端输出都不许裁。
+  bool _widthResizePending = false;
+
+  /// @brief 取走一张"宽度变化后允许裁剪一次"的许可。
+  bool takeWidthResizePermit() {
+    final permit = _widthResizePending;
+    _widthResizePending = false;
+    return permit;
+  }
+
   @override
   void resize(
     int newWidth,
@@ -391,6 +448,9 @@ class ReflowingTerminal extends Terminal {
     // 光标保持绝对行索引；内容比新网格高时其余部分留在 `lines` 里当 scrollback。
     final needsReflow =
         (widthChanged || newHeight != oldHeight) && usable;
+    // 转屏是唯一允许页面层裁尾部空行（会移动视口起点）的时机，见
+    // `_widthResizePending`。退化尺寸不算：那种情况下我们根本没重建。
+    if (widthChanged && usable) _widthResizePending = true;
     final snapshot =
         needsReflow ? TerminalReflow.capture(mainBuffer) : null;
 
@@ -400,12 +460,13 @@ class ReflowingTerminal extends Terminal {
       final stats = TerminalReflow.rebuild(mainBuffer, snapshot, newWidth, newHeight);
       if (stats != null) {
         lastReflow = stats;
+        lastBottomPad = stats.bottomPad;
         reflowCount++;
         ReflowDiag.log(
           'reflow cols=${stats.oldCols}->${stats.newCols} '
           'rows=$oldHeight->$newHeight '
           'logical=${stats.logicalLines} physical=${stats.physicalLines} '
-          'anchor=top '
+          'anchor=top pad=${stats.bottomPad} '
           'contentRows=0..${stats.logicalLines > 0 ? stats.logicalLines - 1 : 0} '
           // 缓冲总行数：反复转屏时若它单调增长，就是"越转越丢"的典型病因，
           // 所以每一次 reflow 都打出来对账。
@@ -423,7 +484,7 @@ class ReflowingTerminal extends Terminal {
       ReflowDiag.log(
         'resize-no-reflow cols=$oldWidth->$newWidth rows=$oldHeight->$newHeight '
         'alt=$isUsingAltBuffer usable=$usable anchor=xterm '
-        'chars=${ReflowDiag.enabled ? ReflowDiag.nowrapChars(mainBuffer.getText()) : 0}',
+        'chars=${_measure ? ReflowDiag.nowrapChars(mainBuffer.getText()) : 0}',
       );
       _logRowLayout(mainBuffer);
     }
@@ -436,7 +497,7 @@ class ReflowingTerminal extends Terminal {
   /// 所以每次重建后都把**非空行的行号 + 行首**列出来，判定标准：
   /// 非空行从 `row=0` 开始**连续**，`scrollBack == 0`。
   static void _logRowLayout(Buffer buffer) {
-    if (!ReflowDiag.enabled) return;
+    if (!_measure) return;
     final viewWidth = buffer.viewWidth;
     var nonEmpty = 0;
     var lastNonEmpty = -1;
@@ -453,9 +514,11 @@ class ReflowingTerminal extends Terminal {
     }
     ReflowDiag.log(
       'layout viewHeight=${buffer.viewHeight} lines=${buffer.lines.length} '
-      'nonEmpty=$nonEmpty cursorRow=${buffer.cursorY} cursorX=${buffer.cursorX} '
+      'nonEmpty=$nonEmpty cursorRow=${buffer.absoluteCursorY} cursorX=${buffer.cursorX} '
       'lastNonEmpty=$lastNonEmpty '
-      'cursorOk=${buffer.cursorY == lastNonEmpty + 1} '
+      // 光标必须落在"最后一个非空行 + 1"。注意要比**绝对行号**——
+      // `cursorY` 是相对视口的，有 scrollBack 时两者不等，拿相对值比会误报。
+      'cursorOk=${buffer.absoluteCursorY == lastNonEmpty + 1} '
       'scrollBack=${buffer.lines.length - buffer.viewHeight} '
       'anchor=top rows=${heads.join('|')}',
     );

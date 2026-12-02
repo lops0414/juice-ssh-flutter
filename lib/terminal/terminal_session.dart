@@ -15,6 +15,7 @@ import '../ssh/port_forward_service.dart';
 import 'terminal_reflow.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
+import 'pty_trace.dart';
 import 'terminal_fonts.dart';
 import 'terminal_output_pump.dart';
 import 'terminal_themes.dart';
@@ -91,6 +92,8 @@ class TerminalSessionController extends ChangeNotifier {
   ///
   /// 先把"滚动尾巴 + 本块"拼起来扫私有模式，再交给终端渲染。
   void _writeToTerminal(String data) {
+    // 字节级证据：zsh 补全列表 / Esc / SIGWINCH 重画到底发了什么（仅诊断构建）。
+    PtyTrace.inbound(data);
     final window = _interactiveTail + data;
     if (window.contains('\x1b[?')) {
       // 以窗口里**最后**一个匹配为准（第 282 轮记录的锐边：窗口尾巴里还留着上一个
@@ -590,6 +593,8 @@ class TerminalSessionController extends ChangeNotifier {
       }
     }
 
+    // 出站字节同样是证据：Esc 到底是 0x1b 还是被键位条改写成了别的。
+    PtyTrace.outbound(payload);
     session.write(payload);
   }
 
@@ -619,6 +624,7 @@ class TerminalSessionController extends ChangeNotifier {
     int pixelWidth,
     int pixelHeight,
   ) {
+    PtyTrace.resize('layout', width, height);
     _pendingResize = (width, height, pixelWidth, pixelHeight);
     _resizeTimer?.cancel();
     _resizeTimer = Timer(const Duration(milliseconds: 40), _flushResize);
@@ -631,6 +637,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (r.$1 == _columns && r.$2 == _rows) return;
     _columns = r.$1;
     _rows = r.$2;
+    PtyTrace.resize('pty', r.$1, r.$2);
     _session?.resize(r.$1, r.$2, pixelWidth: r.$3, pixelHeight: r.$4);
   }
 

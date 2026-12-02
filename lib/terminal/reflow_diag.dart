@@ -1,3 +1,5 @@
+import 'pty_trace.dart';
+
 /// @brief 终端尺寸/reflow 的专用诊断开关。
 ///
 /// 只在 `--dart-define=REFLOW_DIAG=true` 的构建里输出；正常发版 `enabled`
@@ -34,7 +36,9 @@ class ReflowDiag {
 
   /// @brief 打一行诊断。
   static void log(String message) {
-    if (!enabled) return;
+    // `PTY_TRACE` 构建同样需要这些行（它在查 zsh 补全丢内容，判据一样是
+    // chars/hash/行布局），所以两个开关任一开启都打印。
+    if (!enabled && !PtyTrace.enabled) return;
     // 用 print 而不是 debugPrint：release 下 debugPrint 会节流丢日志，
     // 而这里要看的恰恰是密集的事件序列。
     // ignore: avoid_print

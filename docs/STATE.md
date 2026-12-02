@@ -426,3 +426,47 @@ reflow cols=51->51 rows=53->48 → 48->46 → 46->44 → 44->38 → 38->34
 ### 恢复条件
 用户再次提到"启动慢/启动重复提示符/启动闪一下"时重启此项；验收口径沿用：
 冷启动 5 次每次 `reflow` ≤ 2 行、无 `rows=X->Y` 阶梯、启动耗时不慢、终端贴顶不被键盘遮挡。
+
+---
+
+## 22. zsh 补全后「Esc → 收键盘」整屏内容消失（2026-12-02，已修复）
+
+现场：`pi@192.168.3.3`（zsh）→ 连按 Tab 弹补全候选 → Esc 取消 → 立刻点键位条 ⌨ 收键盘，
+MOTD 只剩前 10 行。原交接见 [`docs/handoff-zsh-completion-vanish.md`](handoff-zsh-completion-vanish.md)。
+
+### 22.1 根因（三条叠在一起，按出现顺序）
+
+1. **裁剪器在"远端输出撑高缓冲区"时误裁**。zsh 弹菜单写了 16 行，缓冲区从 29 行涨到 41 行；
+   `_trimTrailingBlankLines` 把末尾 12 行空行裁掉 → `scrollBack 12 → 0`，屏幕内容整体上移 12 行。
+2. **过期裁剪许可**。`_widthResizePending` 在连接时（80→55 列）置位，但之后每帧都走
+   `lines.length <= viewHeight` 提前返回、没被消费；等菜单撑高缓冲时它突然生效 —— 这就是第 1 条误裁的直接扳机。
+3. **裁剪同时把光标绝对行改错**。xterm 的 `cursorY` 是相对视口的：裁剪 12 行后 `scrollBack 12 → 0`
+   而 `cursorY` 不变，光标绝对行从 23 掉到 11；收键盘重建时按错误位置恢复光标，
+   zsh 随后的 `ESC[J` 正好从第 11 行擦到屏幕底部 —— `nonEmpty 18 → 9`，MOTD 尾部真丢。
+
+### 22.2 修复
+
+| 文件 | 改动 |
+|---|---|
+| `lib/terminal/terminal_reflow.dart` | 移除"视觉锚点"（不再补行钉住视口起点），高度变化一律**贴底**：变高露出更多历史、内容贴顶、空白只在末尾（原版 `UnicodeTranscript.resize` 的 `mScreenFirstRow -= N` 语义） |
+| `lib/terminal/terminal_reflow.dart` | 新增 `_widthResizePending` + `takeWidthResizePermit()`：裁剪许可只发给**宽度变化（转屏）**后的那次布局 |
+| `lib/terminal/terminal_page.dart` | `_trimTrailingBlankLines`：许可在**任何提前返回之前**消费；主屏无许可直接 `return 0` |
+| `lib/main.dart` | 新增 `--dart-define=SEMANTICS=true` 诊断开关（`ensureSemantics()`），让 `uiautomator dump` 能看到控件文本，替代像素盲点 |
+| `tools/ui_dump.py` | 语义树列节点 / 按文本精确点击（`wm size` 有 override 时 1:1，不套 4/3） |
+
+### 22.3 真机验收（2010，`PTY_TRACE` + `SEMANTICS` 构建，设备 `d36b8b5d`）
+
+三步极限快速复现（`input tap` 连续脚本，间隔 60~350ms）：
+
+| 检查 | 判据 | 结果 |
+|---|---|---|
+| 内容不丢 | `nonEmpty` 恒定 | 18 → 18（修复前 18 → 9） |
+| 不误裁 | `trimmed` | 全程 **0**（修复前 12） |
+| 视口贴顶 | `scrollBack` | 0，内容 `range=0..23` 贴顶 |
+| 内容完整 | `chars/nowrapHash` | `641 → 641`、`intact=true` |
+| 自动落回 | 截图 | 收键盘后 MOTD 从 Welcome 到 Last login 全可见，无需滚动 |
+| 弹收键盘 | 截图 | 一轮 29↔52 行往返后内容仍完整、贴顶 |
+| 转屏 | `reflow cols=55->116 / 116->55` | `intact=true`，横竖屏内容完整、首行不被切 |
+
+正式包 **2011**（无诊断开关）已安装到真机。
+

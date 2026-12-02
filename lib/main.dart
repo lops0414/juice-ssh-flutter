@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 
 import 'app/app.dart';
 import 'app/app_resources.dart';
@@ -10,6 +11,12 @@ import 'app/settings_controller.dart';
 import 'app/system_ui.dart';
 import 'data/juice_database.dart';
 import 'debug/diag_probe.dart';
+
+/// @brief 诊断构建强制开启语义树时持有的句柄。
+///
+/// `ensureSemantics()` 返回的句柄一旦被释放，引擎就会停止构建语义树；
+/// 所以必须留一个全局引用，让它活到进程结束。
+SemanticsHandle? _semanticsHandle;
 
 /// @brief 应用入口。
 ///
@@ -21,6 +28,15 @@ import 'debug/diag_probe.dart';
 /// 初始化完成后再切到真正的应用。
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 诊断构建（`--dart-define=SEMANTICS=true`）：强制构建语义树。
+  //
+  // 没有它时 `adb shell uiautomator dump` 只能看到一个空的 `android.view.View`，
+  // 自动化只能靠截图像素估坐标，点不准（键位条 ⌨、连接条目都踩过）。开启后每个
+  // 可点击控件都会出现在无障碍树里（文本在 `content-desc`），
+  // 用 `bounds` 精确点击即可。正式发版不带这个开关，零开销。
+  if (const bool.fromEnvironment('SEMANTICS')) {
+    _semanticsHandle = SemanticsBinding.instance.ensureSemantics();
+  }
   // 原版首页顶部是整片 `#F0D235`（状态栏与标题栏同色、连成一片）。Android 主题里
   // `android:statusBarColor` 取的是更暗的 `colorPrimaryDark(#D5BA31)`，所以这里
   // 在首帧之前显式覆盖一次，冷启动就是沉浸的。

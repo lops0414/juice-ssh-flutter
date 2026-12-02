@@ -29,8 +29,10 @@ import 'terminal_pickers.dart';
 import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
+import 'terminal_reflow.dart';
 import 'terminal_session.dart';
 import 'reflow_diag.dart';
+import 'pty_trace.dart';
 
 /// @brief SSH 终端会话页面。
 ///
@@ -618,8 +620,42 @@ class _TerminalPageState extends State<TerminalPage>
     _diagResize(terminal, tag);
     final trimmed = _trimTrailingBlankLines(terminal);
     _clampTerminalScroll(extraShift: trimmed);
+    _traceGeometry(terminal, tag, trimmed);
     var head = terminal.buffer.getText().toString().replaceAll('\n', '/').trim();
     if (head.length > 44) head = head.substring(0, 44);
+  }
+
+  /// @brief 布局后把"缓冲内容 / 视口 / 滚动偏移"打在同一行（PTY_TRACE 构建）。
+  ///
+  /// 分不清"内容没了"与"内容还在但视口挪走了"时，这一行就是判据：
+  /// `nonEmpty` 是缓冲里非空行的数量，`range` 是它们的位置，`pixels/max`
+  /// 是滚动偏移。三者一起看，就能区分三种失败：
+  /// 1. 内容真丢 → `nonEmpty` 变小；
+  /// 2. 内容还在但被滚到视口外 → `nonEmpty` 不变、`pixels != max`；
+  /// 3. 内容在视口内但没画 → 三者都正常（渲染问题）。
+  void _traceGeometry(Terminal terminal, String tag, int trimmed) {
+    if (!PtyTrace.enabled) return;
+    final buffer = terminal.buffer;
+    var nonEmpty = 0;
+    var first = -1;
+    var last = -1;
+    for (var i = 0; i < buffer.lines.length; i++) {
+      if (buffer.lines[i].getText().trim().isEmpty) continue;
+      nonEmpty++;
+      if (first < 0) first = i;
+      last = i;
+    }
+    final scroll = _terminalScroll.hasClients ? _terminalScroll.position : null;
+    PtyTrace.mark(
+      'geom[$tag] cols=${terminal.viewWidth} rows=${terminal.viewHeight} '
+      'lines=${buffer.lines.length} trimmed=$trimmed '
+      'nonEmpty=$nonEmpty range=$first..$last '
+      'cursor=${buffer.cursorX},${buffer.cursorY} '
+      'scrollBack=${buffer.lines.length - terminal.viewHeight} '
+      'pixels=${scroll?.pixels.toStringAsFixed(1) ?? '-'} '
+      'max=${scroll?.maxScrollExtent.toStringAsFixed(1) ?? '-'} '
+      'stuck=$_terminalStuckToBottom alt=${buffer.isAltBuffer}',
+    );
   }
 
   /// @brief 诊断（编译期开关 RESIZE_DIAG=true）：记录尺寸、行数与关键内容行号。
@@ -668,6 +704,24 @@ class _TerminalPageState extends State<TerminalPage>
   int _trimTrailingBlankLines(Terminal terminal) {
     final buffer = terminal.buffer;
     final viewHeight = terminal.viewHeight;
+    // **必须在任何 return 之前取走许可**。真机教训（2009）：连接时那次
+    // 80→55 的宽度变化留下的许可，因为之后每帧都走
+    // `lines.length <= viewHeight` 提前返回，一直没被消费；等 zsh 的 Tab 菜单
+    // 把缓冲区撑到 41 行时突然生效，把菜单残留的 12 行空行裁掉 ——
+    // `scrollBack 12 → 0` 且光标绝对行从 23 掉到 11，收键盘后 zsh 的 `ESC[J`
+    // 正好擦在 MOTD 尾部（`nonEmpty 18 → 9`）。
+    final allowTrim =
+        terminal is! ReflowingTerminal || terminal.takeWidthResizePermit();
+    // 历史：曾经在纯高度变高时补"视觉锚点"空行来钉住视口起点，这段让路逻辑
+    // 因此保留。2026-12-02 用户否决了锚点方案（"应该自己落回原始位置"），
+    // `TerminalReflow` 已不再补行、`lastBottomPad` 恒 0；这里保留防御性判断，
+    // 万一将来有别的路径补行也不会被裁掉。
+    //
+    // 备用屏不算（它必须正好一屏，见下）。
+    final keepBottom = (terminal is ReflowingTerminal && !buffer.isAltBuffer)
+        ? terminal.lastBottomPad
+        : 0;
+    if (keepBottom > 0) return 0;
     if (viewHeight <= 0 || buffer.lines.length <= viewHeight) return 0;
 
     // 备用屏（htop/vim 这类交互式程序在用的屏）：**必须正好一屏**，否则 xterm 内层
@@ -684,6 +738,17 @@ class _TerminalPageState extends State<TerminalPage>
       }
       return popped;
     }
+
+    // 主屏：**只有宽度变化（转屏）后的那次布局允许裁**。
+    //
+    // 裁剪会把末尾空行删掉，视口起点跟着前移（xterm 的视口 = 最后 viewHeight 行），
+    // 屏幕内容整体上移。真机复现（2026-12-02 20:20）：Tab 弹补全菜单 → Esc 取消 →
+    // 立刻收键盘，菜单残留的 12 行空行被裁掉（`trimmed=12`、`scrollBack 12 → 0`），
+    // zsh 随后按旧行号发的 `ESC[J` 就擦在 MOTD 上，只剩前 10 行。
+    //
+    // 纯高度变化（键盘起落）不需要裁 —— rebuild 已经把内容顶部对齐并补足一屏；
+    // 远端输出（菜单、多行打印）撑出来的行是正常滚动缓冲，更不能裁。
+    if (!allowTrim) return 0;
 
     var removable = 0;
     for (var y = buffer.lines.length - 1; y >= viewHeight; y--) {
