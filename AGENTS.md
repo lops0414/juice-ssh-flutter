@@ -80,3 +80,61 @@
 - **坐标空间陷阱**：`adb shell input tap` 用**物理像素**（1440×3168），而 `uiautomator dump` / `screencap`
   输出是 **0.75×**（1080×2376）。换算 `物理 = dump × 4/3`。按 dump 坐标直接点会点错控件
   （实测：点键位条 ⌨ 变成点终端，误判为“命中区与绘制区不一致”）。
+
+## 9. 禁止用"改布局 / 动 insets"来修内容缺失（2026-10-31 判定路线不可行）
+
+背景：为修「Esc 关候选框后内容缺失」，曾尝试从布局层消灭"一次动作 27 次 resize"的 resize 风暴：
+`Scaffold(resizeToAvoidBottomInset: false)` + `MediaQuery.removeViewInsets(removeBottom: true)` +
+`SizedBox(targetH)` 冻结 + `Padding(bottom: ime ? kb : 0)`。`rs` 确实从 27 → 2 → 0，但**这条路线判定为不可行，禁止再用**。
+
+**实测代价（每一条都是真机现象，不是推测）**：
+
+- `resizeToAvoidBottomInset: false` 后 body 不再为键盘让位，`Column` 撑到屏幕物理底部 →
+  **Hacker's Keyboard 键位条被键盘完全盖住**（用户实测：进终端键位条不出现）。键位条是 `Column` 最后一个子节点，
+  靠"Column 撑满 body"贴底，该参数是它能贴在键盘上沿的唯一机制。
+- 为把键位条移回来加 `Padding(bottom: _imeVisible ? _kbHeight : 0)`，`_kbHeight` 逐帧被 insets 覆盖 →
+  `rs` 从 2 涨回 **7**，并出现 **`rows=0` / `rows=1` 退化尺寸**（违反规则 3）。
+- `_kbHeight` / `_fullHeight` 这类"缓存值"在键盘动画期间必然被中间帧污染：布尔翻转发生在动画**开头**，
+  采集时机落在动画**过程中**，任何"记录父高/键盘高"的写法都会被污染。
+- 即使 `rs` 降到 0、`intact=true`、单提示符达成，**用户实测仍可能未修好**（键位条缺失即验收不通过）。
+
+**规则**：
+
+1. **`Scaffold.resizeToAvoidBottomInset` 保持默认（true），不得为修内容问题改它**；不得用
+   `MediaQuery.removeViewInsets` 包裹终端子树；不得用 `SizedBox`/`Padding` 在布局层冻结高度。
+
+   **唯一例外（2026-10-31 用户裁定，编号 EX-1）**：仅当**同时满足**下列全部条件时，允许把
+   `resizeToAvoidBottomInset` 设为 `false`，并把 body 改成 `Stack`（终端 `Positioned(height: fullH − keybarH)`、
+   键位条 `Positioned(bottom: imeVisible ? kbHeight : 0)`）：
+
+   - 终端高度**只由 `fullH − keybarH` 决定**，与 `viewInsets` 数值无关 → 键盘弹收期间 `cols/rows` 恒定、
+     `rs = 0`、`WC send = 0`（零 SIGWINCH，从根上不触发 zsh 重画）；
+   - 键位条位置**尊重用户设置**（可顶可底，默认底部）；底部设置时 `bottom = imeVisible ? kbHeight : 0`，
+     保证浮在键盘上沿**不被遮挡**（这是上一次该路线失败的直接原因）；
+   - `imeVisible` / `kbHeight` / `fullH` **只在 `didChangeMetrics` 维护**，`kbHeight` 需连续 3 帧不变才写入，
+     且**不参与本次布局之外的计算**；
+   - `obscuredBottom = imeVisible ? kbHeight : 0` 只用于**视口裁剪 + 自动滚动**（让光标行始终在键盘上沿之上），
+     **不得改 rows**；
+   - 通过验收硬线：键盘弹收全程 `rs=0`/`WC=0`、键位条两种设置各一张截图、键盘弹起时底部 `~ >` 完整可见、
+     `VERDICT` 10/10 PASS。
+
+   EX-1 一旦任一条不满足 → 立即回退到 `resizeToAvoidBottomInset: true` 的基线，并把失败证据补进本节。
+
+   **EX-1 实测结论（2026-10-31，已作废，禁止再试）**：条件 2（键位条底部设置不被键盘遮挡）**三次均不满足**。
+
+   | 版本 | 改动 | 截图 | 键位条 |
+   |---|---|---|---|
+   | 3222 | EX-1 首次（`resizeToAvoidBottomInset:false` + `Stack`/`Positioned` + `didChangeMetrics` 缓存） | `ex1_up.png` 489,019 B | 消失 |
+   | 3224 | ＋三处修法（`setState` 提到 `return` 前 / `initState` post-frame 初始化 / `kbH` 兜底） | `ex1b_up.png` 481,716 B | 消失 |
+   | 3226 | ＋`SizedBox(height: fullH)` + `Stack(fit: StackFit.expand)` | `ex1c_up.png` 481,881 B | 消失 |
+
+   三次实测中**终端侧均正常**（14 行 MOTD 完整、单 `~ >`），只有键位条不出现；`481,716 → 481,881`（差 165 B，仅时钟数字变化）证明"`Stack` 缺显式高度"被证伪。
+   回退后 3223/3225/3227 键位条均恢复（499,343 / 497,264 / 498,960 B）。
+   **结论：把 `resizeToAvoidBottomInset` 设为 `false` 后，`Column` 最后一个子节点式的键位条在本工程里无法可靠贴到键盘上沿；此路线永久封存，不得再以任何形式重试。**
+2. 内容缺失的修复**只能限制在 reflow 内部**（`ReflowingTerminal.resize`）：
+   `super.resize` 前存纯数据快照（每行字符串 + 长度 + 光标 + `nowrapHash`）→ 原逻辑跑完 →
+   校验 hash/chars → 不一致就用快照完整重放 + CUP 还原光标。**布局层一行不改。**
+3. 若修复需要动布局层才能见效，**先停下来判定路线是否可行**，并以"键位条可见性 + `rs` 次数 + 内容 `hash` 一致"
+   三项同时达标为准；任一项退化即回退该路线，不得"为了内容牺牲键位条"。
+4. 判定一条路线是否可行，**必须由用户在真机实测**（尤其是键位条、单提示符、内容完整）；
+   agent 自测的 `rs`/`intact`/截图不能替代用户的实测结论。
