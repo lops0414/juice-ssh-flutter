@@ -269,9 +269,14 @@ class _ConnectionEditorScreenState extends State<ConnectionEditorScreen> {
   // ------------------------------------------------------------- 展示辅助 --
 
   /// @brief 标题文案：新建用 `new_connection`，编辑用 `update_connection`。
+  ///
+  /// `id == 0` 也按新建处理：长按菜单的「重复」把源连接字段预填进来当草稿
+  /// （`copyWith(id: 0)`），它最终走的是新建保存路径，标题必须一致。
   String get _title {
     final connection = widget.connection;
-    if (connection == null) return context.s('new_connection');
+    if (connection == null || connection.id == 0) {
+      return context.s('new_connection');
+    }
     // 原版标题固定 `@string/update_connection`（不是连接昵称）。
     return context.s('update_connection');
   }
@@ -364,6 +369,26 @@ class _ConnectionEditorScreenState extends State<ConnectionEditorScreen> {
     // 3. identity 行只对 ssh/telnet/mosh 有效；这些类型必须至少有一个身份。
     if (!isLocal && _identityIds.isEmpty) {
       _toast(s('you_must_select_an_identity'));
+      return;
+    }
+
+    // 4. **不允许保存重复连接**：同一类型 + 同一地址 + 同一端口（local 只比地址）
+    //    且不是当前正在编辑的这条，一律拒绝。真机曾出现「常用」里两条
+    //    `192.168.3.3`（已连接 30 次 / 已连接两次）—— 同一主机被重复建连，
+    //    列表里分不清哪条是哪条，用户明确要求不能重复。
+    //
+    //    编辑已有连接时要比 `widget.connection?.id`，否则保存自己也会被自己拦住。
+    final editingId = widget.connection?.id ?? 0;
+    final existing = await _db.connections();
+    final duplicate = existing.any(
+      (c) =>
+          c.id != editingId &&
+          c.type == _type &&
+          c.address == address &&
+          (isLocal || c.port == parsedPort),
+    );
+    if (duplicate) {
+      _toast(s.format('connection_already_exists', [nickname.isEmpty ? address : nickname]));
       return;
     }
 

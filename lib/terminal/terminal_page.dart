@@ -304,6 +304,11 @@ class _TerminalPageState extends State<TerminalPage>
     Timer(const Duration(seconds: 3), () {
       if (!mounted) return;
     });
+    // **进入页面立刻切状态栏**，不要等会话变化回调。
+    // 初始状态就是 `connecting`，`_onSessionChanged` 不会被触发，状态栏会停在
+    // 上一个页面（首页黄色 / 主题默认色）—— 真机实测连接中这一屏的状态栏是一条
+    // 灰蓝色带，与页面纯黑底之间有明显分界，用户报"加载页没有沉浸感"。
+    _syncStatusBar();
     if (acquired.created) {
       // 建连过程可能弹对话框，等首帧渲染完再开始，避免在 initState 期间弹窗。
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1216,6 +1221,11 @@ class _TerminalPageState extends State<TerminalPage>
                   // `o_term.png` 实测第一行墨迹 y=137 = 128 + 9（字形在行内的偏移）。
                   // 本复刻是 edge-to-edge（body 真的从 y=0 起），所以要自己让出状态栏，
                   // 否则第 0 行会被状态栏盖掉（实测首行墨迹落在 128）。
+                  //
+                  // **连接中 / 连接失败两屏例外**：它们是整块不透明黑底
+                  // （`_ConnectingView` / `_FailureView`），必须铺到 y=0 才有沉浸感。
+                  // 真机实测（2026-12-02 21:41，fake 地址连接中）：状态栏是一条
+                  // 灰蓝色带、下面才是黑底，用户报"加载页没有状态栏沉浸"。
                   child: Padding(
                     // 键位条在**终端上方**时，它自己已经让出了状态栏高度（上面那个
                     // `Padding(top: topInset)`）；终端这里再让一次，就会在
@@ -1225,7 +1235,9 @@ class _TerminalPageState extends State<TerminalPage>
                     padding: EdgeInsets.only(
                       top: (position == 0 && _popupKeyboardVisible)
                           ? 0
-                          : topInset,
+                          : (_connectingNow || _failedNow)
+                              ? 0
+                              : topInset,
                     ),
                     // 页面级不再剥夺任何拖动设备：`dragDevices` 一旦为空，普通 shell 就
                     // 彻底滑不动，而它依赖的"交互式程序"标志会误判/滞留（普通 shell 自己
@@ -1569,6 +1581,9 @@ class _TerminalPageState extends State<TerminalPage>
   /// 没有任何键位条（用户实测指出我们旧版把 hacker keyboard 也画出来了）。
   bool get _connectingNow =>
       _controller.state == TerminalSessionState.connecting;
+
+  /// @brief 连接失败页是否正在显示（整块黑底，同样要铺到状态栏顶端）。
+  bool get _failedNow => _controller.state == TerminalSessionState.failed;
   /// @brief 按会话状态切换正文：连接中 / 连接失败 / 已连接或已关闭。
   Widget _buildBody() {
     switch (_controller.state) {

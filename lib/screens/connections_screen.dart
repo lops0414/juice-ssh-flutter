@@ -227,15 +227,15 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
       case 'edit':
         await _openEditor(connection);
       case 'duplicate':
-        final copy = connection.copyWith(
+        // **不能直接写库**：直接 `saveConnection(copy)` 会造出一条地址/端口完全
+        // 相同的连接，首页「常用」里就会出现两个一模一样的条目（用户实测：
+        // 两条 `192.168.3.3`，一条"已连接 30 次"、一条"已连接两次"）。
+        // 现在改成打开编辑器、把源连接字段预填进去当草稿：用户可以改地址/昵称，
+        // 保存时由编辑器统一做重复校验（同地址同端口会被拒绝）。
+        await _openEditor(connection.copyWith(
           id: 0,
           nickname: s.format('copy_of', [connection.nickname]),
-        );
-        final newId = await _db.saveConnection(copy);
-        // 复制时一并复制身份关联，与原版「副本可直接用」的行为一致。
-        final links = _identityLinks[connection.id] ?? const <int>[];
-        if (links.isNotEmpty) await _db.setConnectionIdentities(newId, links);
-        await _load();
+        ));
       case 'share':
         await SharePlus.instance.share(
           ShareParams(

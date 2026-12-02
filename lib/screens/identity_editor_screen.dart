@@ -201,6 +201,33 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
       clearPrivateKey: !_identity.hasPrivateKey,
       clearPrivateKeyPassword: !_identity.hasPrivateKey,
     );
+
+    // **不允许保存重复身份**：用户名、密码、私钥三者完全相同、且不是当前编辑
+    // 的这条，一律拒绝。用户明确要求「用户名密码也不能重复」—— 重复身份会让
+    // 连接编辑器里的身份选择列表出现两个一样、无法区分的条目。
+    final all = await _db.identities();
+    final duplicate = all.any(
+      (i) =>
+          i.id != _identity.id &&
+          i.username == saved.username &&
+          i.password == saved.password &&
+          i.privateKey == saved.privateKey,
+    );
+    if (duplicate) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            s.format(
+              'identity_already_exists',
+              [nickname.isEmpty ? username : nickname],
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
     await _db.saveIdentity(saved);
     if (!mounted) return;
     navigator.pop(saved.id);
