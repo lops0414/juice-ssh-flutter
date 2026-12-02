@@ -62,6 +62,13 @@ dev_dependencies:
 dependency_overrides:
   dbus: ^0.8.0
 
+  # 本地打补丁的 xterm。上游把 `enableSuggestions` 写死为 false，Flutter 引擎
+  # 会翻成 TYPE_TEXT_VARIATION_VISIBLE_PASSWORD（inputType=0x80091），ColorOS
+  # 于是强制切自带安全键盘（窗口带 FLAG_SECURE）→ 真机 screencap 全黑。
+  # 补丁内容与升级步骤见 third_party/xterm/PATCH.md。
+  xterm:
+    path: third_party/xterm
+
 flutter:
   uses-material-design: true
 

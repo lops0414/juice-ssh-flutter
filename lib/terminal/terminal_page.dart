@@ -30,6 +30,7 @@ import 'terminal_dismiss.dart';
 import 'session_host.dart';
 import 'terminal_metrics.dart';
 import 'terminal_session.dart';
+import 'reflow_diag.dart';
 
 /// @brief SSH 终端会话页面。
 ///
@@ -85,7 +86,8 @@ class TerminalPage extends StatefulWidget {
 }
 
 /// @brief 终端页的 State：持有会话控制器、手势识别与复制/键盘等交互状态。
-class _TerminalPageState extends State<TerminalPage> {
+class _TerminalPageState extends State<TerminalPage>
+    with WidgetsBindingObserver {
   /// @brief 当前连接对应的会话控制器（由 `SessionHost` 持有）。
   late final TerminalSessionController _controller;
 
@@ -136,6 +138,34 @@ class _TerminalPageState extends State<TerminalPage> {
   ///
   /// `Toggle Keyboard` 键维护的软键盘显隐状态（理由见 `_toggleSoftKeyboard`）。
   bool _softKeyboardVisible = false;
+
+  /// @brief 键盘切换的异步尾巴没回来前忽略后续点击。
+  ///
+  /// 用户实测"点 ⌨ 有时弹两次 / 刚收起来又弹出"：`_toggleSoftKeyboard` 以前是
+  /// `await` 平台通道再分支，连点时第二次读到过期状态，而第一次那个 600ms 的
+  /// 补 show 还在路上。现在用这个标志把同一时刻的多次点击合并成一次。
+  bool _kbBusy = false;
+
+  /// @brief 诊断计数：本轮累计发出了几次 show / hide（一次点击只允许各 +1）。
+  int _kbShows = 0;
+  int _kbHides = 0;
+
+  /// @brief 键盘/键位条动画期间用的"稳定高度"。
+  ///
+  /// 输入法高度动画期间 `LayoutBuilder` 的 `maxHeight` 每帧都在变，而 xterm 的
+  /// `TerminalView` 会在布局里按新高度 resize 缓冲并回调 `onResize` → 每帧一次
+  /// window-change。真机冷启动实测因此产生 12 次 resize
+  /// （`rows` 53→48→46→44→38→36→33→32→31→30→29→28→27，`cols` 全程 51），
+  /// 违反"一次动作 1 个 window-change"。
+  ///
+  /// 对策：连续 3 帧高度不变才更新 [stableHeightForLayout]，动画期间沿用旧值，
+  /// 终端几何保持恒定；动画结束时只应用**一次**最终高度（幂等）。
+  double? _stableHeight;
+  double? _pendingHeight;
+  int _heightSettleFrames = 0;
+
+  /// 当前可用于布局的稳定高度（null = 还没稳定过，先用实时值）。
+  double? get stableHeightForLayout => _stableHeight;
 
   /// @brief 上一次看到的会话状态，用来识别"刚连上"这个瞬间。
   ///
@@ -213,6 +243,8 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
+    // 监听 metrics 变化，用它同步维护 `_softKeyboardVisible`（见 `didChangeMetrics`）。
+    WidgetsBinding.instance.addObserver(this);
     _showTutorial = !SettingsController.instance.terminalTutorialSeen;
     // 会话归 SessionHost 所有，页面只**附着**。已经有活动会话时直接接上
     // （原版从通知栏回到终端也是这个语义），不再重复建连。
@@ -372,7 +404,27 @@ class _TerminalPageState extends State<TerminalPage> {
     // `Theme.of(context).primaryColor` —— 后者不是原版 `colorPrimaryDark` 的值，
     // 用户实测"回首页没沉浸"就是这个原因（原版主界面状态栏 = (213,186,49)）。
     unawaited(JuiceSystemUi.setStatusBar(JuiceFixedColors.homeStatusBar));
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// @brief 同步维护软键盘可见状态。
+  ///
+  /// 用户用系统手势把键盘划下去、或输入法自己收起时，Dart 侧的记账值必须跟上，
+  /// 否则下一次点 ⌨ 等于白点（旧实现靠 `await isImeVisible()` 兜底，代价是
+  /// 连点时读到过期状态）。这里只更新字段、**不 setState**：metrics 回调里
+  /// 触发重建会打乱布局，键盘显隐本来也不改变终端页自身的构建结果。
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    final insets = View.of(context).viewInsets.bottom;
+    final visible = insets > 0;
+    if (visible == _softKeyboardVisible) return;
+    _softKeyboardVisible = visible;
+    if (ReflowDiag.enabled) {
+      debugPrint('kbd insets visible=$visible insets=$insets');
+    }
   }
 
   // ---------------------------------------------------------- 复制 --
@@ -524,26 +576,34 @@ class _TerminalPageState extends State<TerminalPage> {
 
   // ---------------------------------------------------------- 键盘 --
 
-  /// @brief 切换软键盘显隐：真实状态从原生侧查，查不到才退回记账值。
+  /// @brief 切换软键盘显隐。
+  ///
+  /// **同步判状态，不 `await` 平台通道**：旧实现在分支前
+  /// `await JuiceSystemUi.isImeVisible()`，用户快速连点时第二次点击读到的是过期
+  /// 状态，加上第一次那个 600ms 的补 show 还在路上，于是"刚收起来又弹出"。
+  /// `_softKeyboardVisible` 改由 `didChangeMetrics` 用 `View.of(context).viewInsets`
+  /// 同步维护（系统手势收键盘也能跟上），这里只读它。
   Future<void> _toggleSoftKeyboard() async {
-    // 真实状态**从原生侧查**（`WindowInsets.isVisible(ime())`）。
-    //
-    // 之前两种 Dart 侧判断都不可靠，用户实测"点了没反应"：
-    //   * 看 `_terminalFocus.hasFocus` —— 那个隐藏输入框长期持有焦点，于是永远走
-    //     "收起"分支，弹不出来；
-    //   * 看 `MediaQuery.viewInsetsOf(context).bottom > 0` —— 实测在终端页这个
-    //     context 下恒为 0（`dumpsys input_method` 的 `mInputShown` 已经是 true），
-    //     于是永远走"显示"分支，收不回去；
-    //   * 纯 Dart 记账 `_softKeyboardVisible` —— 用户用系统手势把键盘划下去之后
-    //     两边就失配了，第一次点击等于白点。
-    // 原生查询不可用时才退回记账值。
-    final visible = await JuiceSystemUi.isImeVisible() ?? _softKeyboardVisible;
-    if (visible) {
-      _softKeyboardVisible = false;
-      _terminalFocus.unfocus();
-      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-    } else {
-      await _showSoftKeyboard();
+    if (_kbBusy) return;
+    _kbBusy = true;
+    final before = _softKeyboardVisible;
+    try {
+      if (before) {
+        _softKeyboardVisible = false;
+        _kbHides++;
+        // 顺序：先 hide 再 unfocus。反过来会让 IME 收不到 hide 就丢了客户端。
+        await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+        if (mounted) _terminalFocus.unfocus();
+      } else {
+        await _showSoftKeyboard();
+      }
+    } finally {
+      _kbBusy = false;
+      if (mounted && ReflowDiag.enabled) {
+        debugPrint('kbd toggle visible=$before->$_softKeyboardVisible '
+            'insets=${View.of(context).viewInsets.bottom} '
+            'shows=$_kbShows hides=$_kbHides');
+      }
     }
   }
 
@@ -669,30 +729,27 @@ class _TerminalPageState extends State<TerminalPage> {
   /// 焦点 attach 存在时序差，所以中间穿插几次延迟与 focus 重试。
   Future<void> _showSoftKeyboard() async {
     // 诊断构建（`--dart-define=NO_KEYBOARD_FOCUS=true`）：不抢焦点。
-    // 一旦终端页聚焦键盘输入，OPPO 的 `OplusSecurityInputMethod` 会盖上来，
-    // 它带 SECURE 标记，`screencap` 于是整屏全黑 —— 真机截图验证就没法做。
     if (DiagProbe.noKeyboardFocus) return;
-    _softKeyboardVisible = true;
-    _terminalFocus.requestFocus();
-    // 等一小段时间让焦点真正落到输入框上再要求显示：紧接着 requestFocus()
-    // 调用 `TextInput.show` 在部分机型上会被忽略（点了不弹）。
-    await Future<void>.delayed(const Duration(milliseconds: 80));
-    // 用户实测："终端里用 Android 键盘打什么都输入不了"（键盘弹着但文本进不去）。
-    // 只 `requestFocus()` 不够：`TerminalView` 在连接期刚重建过，焦点节点可能仍是
-    // "已聚焦"状态，于是引擎不会重新 attach 文本输入客户端 —— 键盘显示着、打字没反应。
-    // 所以先 `unfocus()` 再 `requestFocus()`，强制走一次 attach，然后才要求显示输入法。
+    if (!mounted) return;
+    if (_softKeyboardVisible) return;
+
+    // 焦点切换是**唯一**能强制 Flutter 重新 attach 文本输入客户端的办法：
+    // 终端焦点节点长期处于"已聚焦"状态，此时 `requestFocus()` 是 no-op，引擎不会
+    // 新建 InputConnection —— 真机实测 `mInputShown=true` 但
+    // `mServedInputConnection=null`，键盘弹着却打不了字。旧实现靠
+    // `unfocus→60ms→requestFocus→120ms→show` 再补 `600ms→show` 绕过，
+    // 代价是一次点击两次 show（"有时弹两次"）。
+    //
+    // 现在只走**一帧**：unfocus → 等一帧 → requestFocus → 等一帧 → show，
+    // 全程只发一次 show，也不依赖任何毫秒数。
     _terminalFocus.unfocus();
-    await Future<void>.delayed(const Duration(milliseconds: 60));
-    _terminalFocus.requestFocus();
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-    // 用户实测：连上后键盘自动弹出，但这时**打字没反应**，点一下屏幕（重新触发焦点）
-    // 就能打字了 —— 说明"弹出输入法"与"文本输入客户端真正挂上"之间存在时序差。
-    // 这里在弹出之后再补一次 focus + show，等价于用户那一下点击，用户就不必再点。
-    await Future<void>.delayed(const Duration(milliseconds: 600));
+    await WidgetsBinding.instance.endOfFrame;
     if (!mounted) return;
     _terminalFocus.requestFocus();
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    _softKeyboardVisible = true;
+    _kbShows++;
     await SystemChannels.textInput.invokeMethod<void>('TextInput.show');
   }
 
@@ -1388,6 +1445,9 @@ class _TerminalPageState extends State<TerminalPage> {
       _swipeStart = null;
       _swipeStartAt = null;
       setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+      // 诊断：单击终端只切**键位条**，IME 状态不许变（用户验收口径）。
+      debugPrint('KEYBAR visible=$_popupKeyboardVisible '
+          'ime=${MediaQuery.viewInsetsOf(context).bottom}');
       return;
     }
     _handleHorizontalSwipe(event);
@@ -1514,6 +1574,21 @@ class _TerminalPageState extends State<TerminalPage> {
               // 视口尺寸变化（旋转屏幕、键位条切换、软键盘起落）后重新贴底。
               // 这里只登记"变了"，真正的修正放到布局结束之后（post-frame），
               // 那时 xterm 才算完新的行列数。
+              // **键盘动画防抖**：输入法高度动画期间 `maxHeight` 每帧都变，而
+              // `TerminalView` 会在布局里按新高度 resize 缓冲并回调 `onResize`
+              // → 每帧一次 window-change（真机冷启动实测 12 次）。
+              // 连续 3 帧高度不变才认为动画结束。这里只用来**抑制重复的
+              // window-change**（见 `_handleTerminalResize` 的尺寸去重），
+              // 布局仍用真实高度，避免 `fitTerminalGrid` 与实际控件尺寸不一致。
+              if (constraints.maxHeight != _pendingHeight) {
+                _pendingHeight = constraints.maxHeight;
+                _heightSettleFrames = 0;
+              } else if (_heightSettleFrames < 3) {
+                _heightSettleFrames++;
+                if (_heightSettleFrames == 3) {
+                  _stableHeight = _pendingHeight;
+                }
+              }
               final size = Size(constraints.maxWidth, constraints.maxHeight);
               // 把这块区域裁成整数行/列：xterm 的视口高度 = 控件高度 - 上下内边距。
               // 让内边距吃掉不足一行/一列的余量，视口高度就恰好是行高的整数倍，

@@ -44,6 +44,44 @@ BANNER = (
     '\a'
 )
 
+# 真实 Ubuntu 24.04.5 LTS 的登录 MOTD（`pi@opi`，中文 locale）。
+#
+# **逐字节照抄**用户提供的原文：行内空格数量（` * Management:` 后 5 个、
+# ` * Support:` 后 8 个）、全角括号与标点（`（ESM）`、`，`、`：`、`。`）、
+# `ESM Apps: ` 后面那个半角冒号 + 空格，一个都不能改 —— 折行位置是"列数 /
+# 单元格宽度 / CJK 双宽"三件事的联合判据，改一个空格就失去比对意义。
+#
+# 真机竖屏（约 51 列）的折行点：
+#   `…(GNU/Linux 6.1.0-1027` / `-rockchip aarch64)`
+#   `可通过以下途径了解如何启用 ESM Apps: 在 https://ubu` / `ntu.com/esm`
+#   `Last login: … from 192.168.3` / `.55`
+MOTD = (
+    'Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 6.1.0-1027-rockchip aarch64)\r\n'
+    '\r\n'
+    ' * Documentation:  https://help.ubuntu.com\r\n'
+    ' * Management:     https://landscape.canonical.com\r\n'
+    ' * Support:        https://ubuntu.com/pro\r\n'
+    '\r\n'
+    '扩展安全维护（ESM）Applications 未启用。\r\n'
+    '\r\n'
+    '2 更新可以立即应用。\r\n'
+    '要查看这些附加更新，请运行：apt list --upgradable\r\n'
+    '\r\n'
+    '39 个额外的安全更新可以通过 ESM Apps 来获取安装。\r\n'
+    '可通过以下途径了解如何启用 ESM Apps: 在 https://ubuntu.com/esm\r\n'
+    '\r\n'
+    "New release '26.04.1 LTS' available.\r\n"
+    "Run 'do-release-upgrade' to upgrade to it.\r\n"
+    '\r\n'
+    'Last login: Fri Oct 30 22:53:00 2026 from 192.168.3.55\r\n'
+    '\r\n'
+    '~ > '
+)
+
+# `--motd`：用真实 MOTD 替换 ANSI 样本（验收用的正式语料）。
+if '--motd' in sys.argv:
+    BANNER = '\x1b[2J\x1b[H' + MOTD
+
 # 第 348 轮：给"普通模式下能否滑屏滚动"的回归验证加 `--many-lines`。
 # 没有历史时 `maxScrollExtent` 是 0，拖动什么都测不出来，所以让服务端在样本后面
 # 直接多吐 60 行，制造确定的可滚历史。
@@ -57,6 +95,16 @@ if '--many-lines' in sys.argv:
 _BURST_LINES = 0
 # pty 的列数（`--screen` 铺满屏画面时按它对齐，由 pty 请求填进来）。
 _PTY_COLS = 80
+
+# `--long-line`：在样本后加一行 205 字符的长行，用来验证**转屏 reflow**。
+# 竖屏 87 列会折成 3 行、横屏 184 列折成 2 行 —— 折行数量随列宽变化，
+# 就是"按新列宽重新折行"的直接证据（旧实现会维持 87 列的折法，右侧留白）。
+if '--long-line' in sys.argv:
+    BANNER += 'LONG ' + '0123456789' * 20 + '\r\n'
+
+# 收到的 window-change（= 一次 SIGWINCH）累计次数，见
+# `check_channel_window_change_request`。验收要求"一次用户动作最多 1 个"。
+_WC = 0
 if '--burst' in sys.argv:
     _BURST_LINES = int(sys.argv[sys.argv.index('--burst') + 1])
 BURST_PAYLOAD = b''
@@ -226,6 +274,20 @@ class _Server(paramiko.ServerInterface):
 
     def check_channel_shell_request(self, channel) -> bool:
         print('%s >>> 客户端请求 shell（会话已建立）' % self.tag, flush=True)
+        return True
+
+    def check_channel_window_change_request(
+        self, channel, width, height, pixelwidth, pixelheight
+    ) -> bool:
+        """PTY 尺寸变化 = 远端会收到 SIGWINCH。
+
+        这是"一次用户动作最多 1 个 window-change"的**客观标尺**：客户端每多发一次，
+        shell 就多画一遍提示符（用户看到的"提示符出现两次"）。
+        """
+        global _WC
+        _WC += 1
+        print('%s >>> WINDOW-CHANGE #%d width=%s height=%s'
+              % (self.tag, _WC, width, height), flush=True)
         return True
 
     def check_channel_exec_request(self, channel, command) -> bool:

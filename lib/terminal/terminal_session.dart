@@ -12,6 +12,7 @@ import '../net/mdns_resolver.dart';
 import '../ssh/isolated_ssh_session.dart';
 import '../ssh/port_forward_registry.dart';
 import '../ssh/port_forward_service.dart';
+import 'terminal_reflow.dart';
 import '../ssh/ssh_service.dart';
 import 'escape_characters.dart';
 import 'terminal_fonts.dart';
@@ -203,7 +204,11 @@ class TerminalSessionController extends ChangeNotifier {
   static const double fontSizeScale = 1.0;
 
   /// @brief 底层 xterm 终端实例，承载回滚缓冲与转义序列解析。
-  late final Terminal terminal = Terminal(
+  ///
+  /// 用 [ReflowingTerminal]（**唯一**相对 3148 交互基线的改动）：它只在
+  /// `resize` 里做"快照 → 改尺寸 → 重建"，保证转屏/键盘改尺寸时逐字符不丢、
+  /// 重建后内容从第 0 行开始；布局、键盘、键位条逻辑一律保持 3148 原样。
+  late final Terminal terminal = ReflowingTerminal(
     maxLines: scrollbackLines,
     // **不重排**：原版终端是 Android Terminal Emulator 的 emulatorview，
     // `TerminalEmulator.setScreenSize()` 只把每行按新宽度裁/补，**从不重新折行**。
@@ -236,6 +241,10 @@ class TerminalSessionController extends ChangeNotifier {
   String? _terminalTitle;
   /// @brief 当前终端列数，随 [Terminal] 的 resize 回调更新。
   int _columns = 80;
+
+  /// @brief 尺寸防抖的定时器与挂起值（见 `_handleTerminalResize`）。
+  Timer? _resizeTimer;
+  (int, int, int, int)? _pendingResize;
 
   /// @brief 初始行数。
   ///
@@ -595,16 +604,34 @@ class TerminalSessionController extends ChangeNotifier {
     return null;
   }
 
-  /// @brief 终端尺寸回调：记住新的列 / 行数并同步给远端 PTY。
+  /// @brief 终端尺寸回调：合并抖动后同步给远端 PTY。
+  ///
+  /// 键盘/键位条高度动画期间，`TerminalView` 在布局里按新高度 resize 缓冲并
+  /// 每帧回调这里；原样转发就是**每帧一个 window-change**。真机冷启动实测
+  /// 一次连接产生 12 次 resize（`rows` 53→48→46→44→38→36→33→32→31→30→29→28→27，
+  /// `cols` 全程 51），违反"一次动作只允许 1 个 window-change"。
+  ///
+  /// 这里做 40ms 尾部防抖：动画/连续变化期间只保留最后一次，稳定后只发 1 次；
+  /// 尺寸与上次相同则直接丢弃（动画结束的幂等校正）。
   void _handleTerminalResize(
     int width,
     int height,
     int pixelWidth,
     int pixelHeight,
   ) {
-    _columns = width;
-    _rows = height;
-    _session?.resize(width, height, pixelWidth: pixelWidth, pixelHeight: pixelHeight);
+    _pendingResize = (width, height, pixelWidth, pixelHeight);
+    _resizeTimer?.cancel();
+    _resizeTimer = Timer(const Duration(milliseconds: 40), _flushResize);
+  }
+
+  /// 把挂起的尺寸真正写给远端（防抖窗口结束时调用）。
+  void _flushResize() {
+    final r = _pendingResize;
+    if (r == null) return;
+    if (r.$1 == _columns && r.$2 == _rows) return;
+    _columns = r.$1;
+    _rows = r.$2;
+    _session?.resize(r.$1, r.$2, pixelWidth: r.$3, pixelHeight: r.$4);
   }
 
   /// @brief 响铃回调，按设置里的响铃模式决定震动 / 通知 / 忽略。
@@ -814,6 +841,8 @@ class TerminalSessionController extends ChangeNotifier {
   /// @brief 释放控制器：先断开会话，再交给父类销毁通知机制。
   @override
   Future<void> dispose() async {
+    _resizeTimer?.cancel();
+    _pendingResize = null;
     await _teardown();
     super.dispose();
   }
