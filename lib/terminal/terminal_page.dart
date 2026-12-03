@@ -1184,6 +1184,9 @@ class _TerminalPageState extends State<TerminalPage>
       // 终端菜单**不夺焦点**：长按只是弹菜单，输入法状态必须保持原样
       // （用户实测 record3.mp4：长按弹菜单把键盘收起来了）。
       keepFocus: true,
+      // 贴屏幕最顶端显示：键盘弹着时触点附近的菜单会被 IME 盖住下半截，
+      // 用户要求"必须最顶端显示"（record3.mp4 第二个问题）。
+      anchorTop: true,
       title: s('terminal'),
       items: [
         for (final entry in const <(String, String)>[
@@ -1782,17 +1785,22 @@ class _TerminalPageState extends State<TerminalPage>
       _swipeStartAt = null;
       return;
     }
-    // 轻点终端 = 弹出键盘开关（原版教程："点击终端以显示弹出键盘"）。
-    // 三个条件缺一不可：本次按压没被长按消费掉、位移在 slop 内、且按住时间
-    // 没到长按阈值 —— 否则长按弹菜单时会顺带把键位条也翻掉。
+    // 轻点终端 = 原版教程里写的「点击终端以显示弹出键盘」：
+    // * 键盘**没弹**时 → 弹出输入法键盘（用户实测录屏 record3.mp4 之后的回归：
+    //   "点击终端没有触发弹出输入键盘"）；
+    // * 键盘**已经弹着**时 → 只切换 hacker 键位条的显隐，不改动 IME
+    //   （docs/STATE.md 第 15 节的验收口径）。
     if (origin != null &&
         !_contextMenuOpen &&
         (event.position - origin).distance <= _longPressSlop &&
         elapsed <= _longPressTimeout) {
       _swipeStart = null;
       _swipeStartAt = null;
-      setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
-      // 诊断：单击终端只切**键位条**，IME 状态不许变（用户验收口径）。
+      if (!_softKeyboardVisible) {
+        unawaited(_showSoftKeyboard());
+      } else {
+        setState(() => _popupKeyboardVisible = !_popupKeyboardVisible);
+      }
       debugPrint('KEYBAR visible=$_popupKeyboardVisible '
           'ime=${MediaQuery.viewInsetsOf(context).bottom}');
       return;

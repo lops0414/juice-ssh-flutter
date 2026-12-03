@@ -66,6 +66,7 @@ Future<T?> showJuicePopupMenu<T>({
   String? title,
   bool anchorAtTouch = false,
   bool keepFocus = false,
+  bool anchorTop = false,
 }) {
   if (items.isEmpty) return Future<T?>.value();
 
@@ -112,9 +113,16 @@ Future<T?> showJuicePopupMenu<T>({
   final left = (anchorAtTouch ? anchor.left : anchor.right - _rightInset - width)
       .clamp(0.0, math.max(0.0, overlaySize.width - width))
       .toDouble();
-  final top = anchor.top
-      .clamp(0.0, math.max(0.0, overlaySize.height - height))
-      .toDouble();
+  // `anchorTop`：菜单贴屏幕最顶端（状态栏下沿）显示。
+  //
+  // 终端页的上下文菜单必须这样放：输入法弹着时，屏幕上大半被 IME 占掉，
+  // 菜单若还贴着触点往下排，下面几项就会被键盘盖住（用户实测 record3.mp4：
+  // "弹出的菜单显示不全被输入键盘遮挡，必须最顶端显示"）。
+  final top = anchorTop
+      ? MediaQuery.paddingOf(context).top
+      : anchor.top
+          .clamp(0.0, math.max(0.0, overlaySize.height - height))
+          .toDouble();
 
   Widget buildMenu(void Function(T? value) onPick) {
     return Material(
