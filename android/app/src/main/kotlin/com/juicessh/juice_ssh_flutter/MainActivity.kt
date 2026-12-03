@@ -151,6 +151,11 @@ class MainActivity : FlutterActivity() {
             return
         }
         menuDimView = dim
+        // 状态栏区域：系统状态栏窗口始终压在最上层，应用子窗口即使铺到 y=0
+        // 也盖不住它（实测状态栏仍是终端底色 (37,78,89)）。所以直接把系统
+        // 状态栏底色刷成与遮罩相同的半透明黑，视觉上与遮罩连成一片；关闭时
+        // 恢复透明（终端页本身就是 transparent，由 Flutter 内容铺满）。
+        window?.statusBarColor = 0x52000000
         dim.animate().alpha(1f).setDuration(160).start()
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start()
     }
@@ -158,6 +163,9 @@ class MainActivity : FlutterActivity() {
     private fun dismissMenuPopup() {
         val dim = menuDimView
         menuDimView = null
+        // 恢复状态栏：终端页状态栏本来就是透明（内容铺满），菜单期间临时
+        // 刷成遮罩色，关闭菜单必须还原，否则状态栏会一直暗着。
+        window?.statusBarColor = android.graphics.Color.TRANSPARENT
         if (dim == null) return
         val wm = getSystemService(android.content.Context.WINDOW_SERVICE)
             as android.view.WindowManager
