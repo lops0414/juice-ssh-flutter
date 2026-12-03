@@ -45,6 +45,30 @@ class JuiceSystemUi {
     }
   }
 
+  /// @brief 弹 Android 原生 ContextMenu（终端长按菜单）。
+  ///
+  /// 为什么不能只用 Flutter Overlay：IME 是系统层窗口（`TYPE_INPUT_METHOD`），
+  /// Flutter 画不到它上面；而系统 ContextMenu 是 Activity 的子窗口，和 IME 的
+  /// 相对层级与原版 JuiceSSH 完全一致（原版就是 `openContextMenu(TerminalView)`）。
+  ///
+  /// 返回被点中的菜单项索引；用户点空白 / 按返回键取消时返回 null。
+  static Future<int?> showContextMenu({
+    required String title,
+    required List<String> items,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<int>('showContextMenu', <String, Object>{
+        'title': title,
+        'items': items,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// @brief 输入法（软键盘）此刻是否**真的可见**。
   ///
   /// 终端页的 `Toggle Keyboard` 键用它来判断该弹出还是收起，而不是自己记账：

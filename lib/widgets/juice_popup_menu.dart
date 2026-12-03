@@ -131,17 +131,10 @@ Future<T?> showJuicePopupMenu<T>({
     menuLeft = ((overlaySize.width - menuWidth) / 2)
         .clamp(0.0, math.max(0.0, overlaySize.width - menuWidth))
         .toDouble();
-    // 默认按**整个屏幕**居中（用户 2026-12-03 明确要求："弹出窗口始终手机屏幕居中"）。
-    final centeredTop = (overlaySize.height - height) / 2;
-    // 但菜单必须**完整可见**：输入法（IME）是系统层窗口，Flutter 的 Overlay 画不到
-    // 它上面去，所以"凌驾于键盘之上"在原版里等价于——菜单整体落在键盘上沿以上。
-    // 原版是 `windowSoftInputMode=adjustResize` + 系统 ContextMenu，菜单本来就在
-    // 缩小后的窗口里完整显示；这里等价处理：居中会压到键盘时向上收，直到底部
-    // 贴住键盘上沿（留 8 的呼吸位）。键盘没弹时 ime=0，就是纯屏幕居中。
-    final ime = MediaQuery.viewInsetsOf(context).bottom;
-    final maxTop = overlaySize.height - ime - height - 8;
-    menuTop = math
-        .min(centeredTop, maxTop)
+    // **始终以整个屏幕（overlay 全高）垂直居中**，不参与任何键盘/可用区计算。
+    // 用户 2026-12-03 两次强调："弹出窗口始终手机屏幕居中，不受输入键盘缩减
+    // 计算可视区"。菜单高度本身已收紧到 44dp 行高，减少键盘弹起时的遮挡面。
+    menuTop = ((overlaySize.height - height) / 2)
         .clamp(0.0, math.max(0.0, overlaySize.height - height))
         .toDouble();
   } else {

@@ -33,6 +33,129 @@ class MainActivity : FlutterActivity() {
     private var keyChannel: MethodChannel? = null
     private var volumeKeysActive = false
 
+    /**
+     * 终端长按菜单：**用 Android 原生 ContextMenu**（原版就是
+     * `registerForContextMenu(TerminalView)` + `openContextMenu`）。
+     *
+     * 为什么必须走原生而不是 Flutter Overlay：IME 是系统层窗口
+     * （`TYPE_INPUT_METHOD`），Flutter 的 Overlay 画不到它上面；而系统 ContextMenu
+     * 是 Activity 的子窗口，在 ColorOS 上与 IME 的相对层级和原版一致 ——
+     * 原版实拍里菜单就是压在输入键盘上沿、键盘仍弹着。
+     */
+    private var pendingMenuResult: MethodChannel.Result? = null
+    private var menuPopup: android.widget.PopupWindow? = null
+
+    private fun showNativeContextMenu(
+        title: String,
+        labels: List<String>,
+        result: MethodChannel.Result,
+    ) {
+        // 只允许一个菜单在途：上一个直接按"取消"收尾。
+        pendingMenuResult?.success(null)
+        pendingMenuResult = result
+
+        val decor = window?.decorView
+        if (decor == null) {
+            pendingMenuResult = null
+            result.success(null)
+            return
+        }
+        val context = this
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        val panel = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(android.graphics.Color.parseColor("#FAFAFA"))
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        if (title.isNotEmpty()) {
+            panel.addView(android.widget.TextView(context).apply {
+                text = title
+                setTextColor(android.graphics.Color.parseColor("#D5BA31"))
+                textSize = 16f
+                setPadding(dp(24), dp(14), dp(24), dp(14))
+            })
+        }
+        labels.forEachIndexed { index, label ->
+            panel.addView(android.widget.TextView(context).apply {
+                text = label
+                setTextColor(android.graphics.Color.parseColor("#333333"))
+                textSize = 16f
+                setPadding(dp(24), dp(14), dp(24), dp(14))
+                isClickable = true
+                setOnClickListener {
+                    val r = pendingMenuResult
+                    pendingMenuResult = null
+                    r?.success(index)
+                    dismissMenuPopup()
+                }
+            })
+        }
+
+        // 全屏遮罩 + 居中面板：原版弹出菜单时**底下整体变暗**（模态观感，
+        // 用户实测反馈"弹出菜单底下整体变暗"）。遮罩与面板放在同一个
+        // PopupWindow 里，才能一起显示在输入法键盘之上。
+        val dim = android.widget.FrameLayout(context).apply {
+            setBackgroundColor(android.graphics.Color.parseColor("#52000000"))
+            isClickable = true
+            setOnClickListener {
+                val r = pendingMenuResult
+                pendingMenuResult = null
+                r?.success(null)
+                dismissMenuPopup()
+            }
+        }
+        val width = (resources.displayMetrics.widthPixels * 0.86f).toInt()
+        dim.addView(
+            panel,
+            android.widget.FrameLayout.LayoutParams(
+                width,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER,
+            ),
+        )
+
+        menuPopup = android.widget.PopupWindow(
+            dim,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            false,
+        ).apply {
+            // **不抢焦点**：focusable=false 时 PopupWindow 不接管键盘焦点，
+            // 输入法保持弹着（原版实拍里菜单出现时键盘还在）。触摸仍由
+            // `isTouchable`（默认 true）接收，菜单项照样可点。
+            isFocusable = false
+            isOutsideTouchable = false
+            setOnDismissListener {
+                val r = pendingMenuResult
+                pendingMenuResult = null
+                r?.success(null)
+                menuPopup = null
+            }
+        }
+        android.util.Log.i("JuiceSshMenu", "show popup items=${labels.size}")
+        menuPopup?.showAtLocation(
+            decor,
+            android.view.Gravity.CENTER,
+            0,
+            0,
+        )
+    }
+
+    private fun dismissMenuPopup() {
+        menuPopup?.dismiss()
+        menuPopup = null
+    }
+
+    override fun onCreateContextMenu(
+        menu: android.view.ContextMenu,
+        v: android.view.View,
+        menuInfo: android.view.ContextMenu.ContextMenuInfo?,
+    ) {
+        super.onCreateContextMenu(menu, v, menuInfo)
+    }
+
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (volumeKeysActive &&
             event.action == android.view.KeyEvent.ACTION_DOWN &&
@@ -122,8 +245,14 @@ class MainActivity : FlutterActivity() {
                         Integer.toHexString(window?.statusBarColor ?: 0),
                 )
                 result.success(null)
-            } else if (call.method == "imeVisible") {
-                // 输入法此刻是否真的可见。终端页的 Toggle Keyboard 键靠它决定
+            } else if (call.method == "showContextMenu") {
+                // 终端长按菜单：交给 Android 原生 ContextMenu 渲染，
+                // 样式与层级才和原版一致（见 showNativeContextMenu 的注释）。
+                val title = call.argument<String>("title") ?: ""
+                val labels =
+                    call.argument<List<Any>>("items")?.map { it.toString() } ?: emptyList()
+                showNativeContextMenu(title, labels, result)
+            } else if (call.method == "imeVisible") {                // 输入法此刻是否真的可见。终端页的 Toggle Keyboard 键靠它决定
                 // 该弹出还是收起 —— Dart 侧自己记账会在系统手势收起键盘后失配，
                 // 表现就是"点了没反应"。
                 val insets = window?.decorView?.rootWindowInsets

@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:math' as math;
 import 'dart:io';
 
@@ -20,7 +20,6 @@ import '../ssh/ssh_service.dart';
 import '../widgets/juice_alert_dialog.dart';
 import '../widgets/keep_alive_dialog.dart';
 import '../widgets/juice_dialogs.dart';
-import '../widgets/juice_popup_menu.dart';
 import 'bell_notifications.dart';
 import 'hardware_keys.dart';
 import 'escape_characters.dart';
@@ -1175,39 +1174,35 @@ class _TerminalPageState extends State<TerminalPage>
     // `getItem(3)`（id 3 的 `snippets` 子菜单项）标题重设为
     // `getString(0x7f1103ad=@string/snippets) + " (" + getString(0x7f11035a) + ")"`。
     // 本复刻的片段功能是免费开放的，这里仍按原版**渲染**该后缀（1:1 优先）。
-    return showJuicePopupMenu<String>(
-      context: context,
-      anchor: at == null
-          ? juiceContextMenuAnchor(context)
-          : Rect.fromLTWH(at.dx, at.dy, 0, 0),
-      anchorAtTouch: true,
-      // 终端菜单**不夺焦点**：长按只是弹菜单，输入法状态必须保持原样
-      // （用户实测 record3.mp4：长按弹菜单把键盘收起来了）。
-      keepFocus: true,
-      // 对话框式：水平/垂直居中于「状态栏下、键盘上」的可用区，背景加暗色遮罩。
-      // 原版 JuiceSSH 的长按菜单就是这个观感（用户实测图1：中间弹出、底下整体
-      // 变暗、像模态窗口）；我们之前的"贴触点 / 贴顶"窄菜单与它差得远（图2）。
-      centered: true,
+    // **原生 ContextMenu**（原版同款 `openContextMenu(TerminalView)`）。
+    //
+    // 为什么必须走原生而不是 Flutter 菜单：IME 是系统层窗口
+    // （`TYPE_INPUT_METHOD`），Flutter 的 Overlay 画不到它上面；系统 ContextMenu
+    // 是 Activity 的子窗口，在本机（ColorOS）上与 IME 的相对层级和原版一致 ——
+    // 用户实拍的原版菜单就是压在输入键盘上沿、键盘仍弹着。
+    // 样式（宽面板、居中、系统字体与底色）也由系统渲染，天然与原版一致。
+    const entries = <(String, String)>[
+      ('copy_screen', 'copy_from_screen'),
+      ('copy_session', 'copy_whole_session'),
+      ('paste', 'paste'),
+      ('snippets', 'snippets'),
+      ('save_transcript', 'save_transcript'),
+      ('share_transcript', 'share_transcript'),
+      ('keep_screen_on', 'keep_screen_on'),
+      ('clear', 'clear'),
+    ];
+    final labels = <String>[
+      for (final entry in entries)
+        entry.$2 == 'snippets'
+            ? '${s('snippets')} (${s('pro_users_only')})'
+            : s(entry.$2),
+    ];
+    final index = await JuiceSystemUi.showContextMenu(
       title: s('terminal'),
-      items: [
-        for (final entry in const <(String, String)>[
-          ('copy_screen', 'copy_from_screen'),
-          ('copy_session', 'copy_whole_session'),
-          ('paste', 'paste'),
-          ('snippets', 'snippets'),
-          ('save_transcript', 'save_transcript'),
-          ('share_transcript', 'share_transcript'),
-          ('keep_screen_on', 'keep_screen_on'),
-          ('clear', 'clear'),
-        ])
-          JuicePopupItem<String>(
-            value: entry.$1,
-            label: entry.$2 == 'snippets'
-                ? '${s('snippets')} (${s('pro_users_only')})'
-                : s(entry.$2),
-          ),
-      ],
+      items: labels,
     );
+    if (index == null || index < 0 || index >= entries.length) return null;
+    return entries[index].$1;
   }
 
   /// @brief 长按终端弹出的上下文菜单，条目与原版逐项一致。
