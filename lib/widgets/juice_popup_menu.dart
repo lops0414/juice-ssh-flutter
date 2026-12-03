@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -64,6 +65,7 @@ Future<T?> showJuicePopupMenu<T>({
   required List<JuicePopupItem<T>> items,
   String? title,
   bool anchorAtTouch = false,
+  bool keepFocus = false,
 }) {
   if (items.isEmpty) return Future<T?>.value();
 
@@ -114,6 +116,72 @@ Future<T?> showJuicePopupMenu<T>({
       .clamp(0.0, math.max(0.0, overlaySize.height - height))
       .toDouble();
 
+  Widget buildMenu(void Function(T? value) onPick) {
+    return Material(
+      // AppCompat 弹出菜单底色：亮色取 `abc_popup_background_mtrl_mult`
+      // = #FAFAFA，暗色 = #303030。第 62 轮把界面切到暗色后，这里原先写死的
+      // #FAFAFA 变成了「白字压近白底」，菜单几乎看不见。第 63 轮改为按主题
+      // 取值，并用截图核对了原版暗色菜单底色实测就是 (48,48,48) = #303030。
+      color: palette.isDark
+          ? const Color(0xFF303030)
+          : const Color(0xFFFAFAFA),
+      elevation: 8,
+      child: Column(
+        children: [
+          // 表头行：原版长按菜单的第一行是 `@string/manage_connection`
+          // （实测与其余项同宽同高、不可点），不是可选项。
+          //
+          // 表头文字取主题的 `colorAccent`（本复刻的 `accentBold`）：原版
+          // 暗色下实测表头是 (213,186,49) = #D5BA31，与该调色板的
+          // `accentBold` 一致；条目文字仍用 `textHeading`（暗色下实测为纯白，
+          // 与克隆一致）。
+          if (title != null)
+            SizedBox(
+              height: juicePopupItemHeight,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: juicePopupHorizontalPadding,
+                ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.copyWith(color: palette.accentBold),
+                  ),
+                ),
+              ),
+            ),
+          for (final item in items)
+            _JuicePopupEntry<T>(
+              item: item,
+              style: style,
+              onTap: () => onPick(item.value),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // `keepFocus: true`：用 Overlay 而不是 `showDialog`。
+  //
+  // 终端页的上下文菜单必须**不打断输入法焦点**：`showDialog` 会 push 一条新
+  // 路由并接管焦点，终端立刻失焦、输入法收起（用户实测录屏 record3.mp4：
+  // "长按弹菜单怎么把键盘收起来了"）。OverlayEntry 不参与路由/焦点管理，
+  // 键盘保持原样；点空白处仍然关闭菜单（自带透明 barrier）。
+  if (keepFocus) {
+    return _showOverlayPopup<T>(
+      context: context,
+      left: left,
+      top: top,
+      width: width,
+      height: height,
+      buildMenu: buildMenu,
+    );
+  }
+
   return showDialog<T>(
     context: context,
     useSafeArea: false,
@@ -131,57 +199,59 @@ Future<T?> showJuicePopupMenu<T>({
           top: top,
           width: width,
           height: height,
-          child: Material(
-            // AppCompat 弹出菜单底色：亮色取 `abc_popup_background_mtrl_mult`
-            // = #FAFAFA，暗色 = #303030。第 62 轮把界面切到暗色后，这里原先写死的
-            // #FAFAFA 变成了「白字压近白底」，菜单几乎看不见。第 63 轮改为按主题
-            // 取值，并用截图核对了原版暗色菜单底色实测就是 (48,48,48) = #303030。
-            color: palette.isDark
-                ? const Color(0xFF303030)
-                : const Color(0xFFFAFAFA),
-            elevation: 8,
-            child: Column(
-              children: [
-                // 表头行：原版长按菜单的第一行是 `@string/manage_connection`
-                // （实测与其余项同宽同高、不可点），不是可选项。
-                //
-                // 表头文字取主题的 `colorAccent`（本复刻的 `accentBold`）：原版
-                // 暗色下实测表头是 (213,186,49) = #D5BA31，与该调色板的
-                // `accentBold` 一致；条目文字仍用 `textHeading`（暗色下实测为纯白，
-                // 与克隆一致）。
-                if (title != null)
-                  SizedBox(
-                    height: juicePopupItemHeight,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: juicePopupHorizontalPadding,
-                      ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          softWrap: false,
-                          overflow: TextOverflow.ellipsis,
-                          style: style.copyWith(color: palette.accentBold),
-                        ),
-                      ),
-                    ),
-                  ),
-                for (final item in items)
-                  _JuicePopupEntry<T>(
-                    item: item,
-                    style: style,
-                    onTap: () =>
-                        Navigator.of(dialogContext).pop<T>(item.value),
-                  ),
-              ],
-            ),
+          child: buildMenu(
+            (value) => Navigator.of(dialogContext).pop<T>(value),
           ),
         ),
       ],
     ),
   );
+}
+
+/// @brief 用 Overlay 承载弹出菜单（不 push 路由、不抢焦点）。
+///
+/// 几何与 `showJuicePopupMenu` 完全一致，区别只有"不改变焦点/键盘状态"。
+Future<T?> _showOverlayPopup<T>({
+  required BuildContext context,
+  required double left,
+  required double top,
+  required double width,
+  required double height,
+  required Widget Function(void Function(T? value) onPick) buildMenu,
+}) {
+  final completer = Completer<T?>();
+  late final OverlayEntry entry;
+  var closed = false;
+
+  void close(T? value) {
+    if (closed) return;
+    closed = true;
+    if (entry.mounted) entry.remove();
+    if (!completer.isCompleted) completer.complete(value);
+  }
+
+  entry = OverlayEntry(
+    builder: (ctx) => Stack(
+      children: [
+        // 透明 barrier：点空白关闭菜单，且不会把点击透传给终端。
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => close(null),
+          ),
+        ),
+        Positioned(
+          left: left,
+          top: top,
+          width: width,
+          height: height,
+          child: buildMenu(close),
+        ),
+      ],
+    ),
+  );
+  Overlay.of(context, rootOverlay: true).insert(entry);
+  return completer.future;
 }
 
 /// @brief 长按上下文菜单的**兜底**锚点。

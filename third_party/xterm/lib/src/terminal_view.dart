@@ -348,13 +348,14 @@ class TerminalViewState extends State<TerminalView> {
   void _onTapDown(_) {
     if (_controller.selection != null) {
       _controller.clearSelection();
-    } else {
-      if (!widget.hardwareKeyboardOnly) {
-        _customTextEditKey.currentState?.requestKeyboard();
-      } else {
-        _focusNode.requestFocus();
-      }
     }
+    // PATCH（本项目偏离上游 4.0.0 的第二处）：上游在这里
+    // `requestKeyboard()` / `requestFocus()`，也就是**按下**的瞬间就抢焦点、
+    // 唤起输入法。本项目的交互约定是「点终端 = 切换键位条，输入法只由键位条
+    // 的 ⌨ 键开关」（见 docs/STATE.md 第 15 节），而且长按弹菜单时也不该顺带把
+    // 输入法弹出来（用户实测录屏 record3.mp4：长按弹菜单时键盘被收起/闪动）。
+    // 焦点与输入法改由页面层的 `_showSoftKeyboard()` 统一控制，这里按下不做
+    // 任何焦点/键盘动作。
   }
 
   void _onSecondaryTapDown(TapDownDetails details) {

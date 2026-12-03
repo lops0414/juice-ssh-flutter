@@ -1181,6 +1181,9 @@ class _TerminalPageState extends State<TerminalPage>
           ? juiceContextMenuAnchor(context)
           : Rect.fromLTWH(at.dx, at.dy, 0, 0),
       anchorAtTouch: true,
+      // 终端菜单**不夺焦点**：长按只是弹菜单，输入法状态必须保持原样
+      // （用户实测 record3.mp4：长按弹菜单把键盘收起来了）。
+      keepFocus: true,
       title: s('terminal'),
       items: [
         for (final entry in const <(String, String)>[
@@ -1656,8 +1659,10 @@ class _TerminalPageState extends State<TerminalPage>
       // 长按已经弹菜单了：把原点清掉，否则抬手时位移仍 ≤ slop，
       // 会被"轻点终端 = 切换弹出键盘"那条分支再吃一次（菜单背后键盘乱跳）。
       _longPressOrigin = null;
-      // 长按期间别让这次按压把软键盘顶出来。
-      _terminalFocus.unfocus();
+      // **不要在这里 unfocus**：用户实测（record3.mp4）"弹出菜单怎么会触发
+      // 输入键盘收缩" —— 长按明明只是一次菜单操作，键盘状态必须保持原样。
+      // 键盘是否弹出只由键位条的 ⌨ 控制；xterm 的 `_onTapDown` 已经改成
+      // 按下不抢键盘（见 third_party/xterm 的 PATCH 注释）。
       _showTerminalMenu(at: at, local: _longPressLocal);
     });
   }
