@@ -44,6 +44,7 @@ class MainActivity : FlutterActivity() {
      */
     private var pendingMenuResult: MethodChannel.Result? = null
     private var menuDimView: android.view.View? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun showNativeContextMenu(
         title: String,
@@ -128,6 +129,7 @@ class MainActivity : FlutterActivity() {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+            // 保持 NOT_FOCUSABLE：窗口不抢输入法焦点（键盘弹着时菜单照常显示）。
             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -170,13 +172,16 @@ class MainActivity : FlutterActivity() {
         val wm = getSystemService(android.content.Context.WINDOW_SERVICE)
             as android.view.WindowManager
         // 出场淡出（120ms），与出场渐显对称；结束再真正移除窗口。
-        dim.animate().alpha(0f).setDuration(120).withEndAction {
+        // 用主线程 Handler 延时移除（`withEndAction` 在窗口动画被打断时可能不执行，
+        // 实测返回键关闭时遮罩淡出但面板还留在屏幕上）。
+        dim.animate().alpha(0f).setDuration(120).start()
+        mainHandler.postDelayed({
             try {
                 wm.removeViewImmediate(dim)
             } catch (_: Exception) {
                 // 窗口已被系统移除等情况，忽略。
             }
-        }.start()
+        }, 130)
     }
 
     override fun onCreateContextMenu(
@@ -187,7 +192,31 @@ class MainActivity : FlutterActivity() {
         super.onCreateContextMenu(menu, v, menuInfo)
     }
 
+    override fun onBackPressed() {
+        // 菜单（原生窗口）打开时，返回键只关菜单；菜单关掉后再次返回才走
+        // Flutter 侧的"你想让会话在后台运行吗"对话框。和 Flutter 的对话框
+        // 一样，浮层与对话框按"从最顶层往下关"处理。
+        if (menuDimView != null) {
+            val r = pendingMenuResult
+            pendingMenuResult = null
+            r?.success(null)
+            dismissMenuPopup()
+            return
+        }
+        super.onBackPressed()
+    }
+
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // 返回键的浮层优先：菜单打开时返回键只关菜单，不能漏到 Flutter 侧。
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && menuDimView != null) {
+            if (event.action == android.view.KeyEvent.ACTION_UP) {
+                val r = pendingMenuResult
+                pendingMenuResult = null
+                r?.success(null)
+                dismissMenuPopup()
+            }
+            return true
+        }
         if (volumeKeysActive &&
             event.action == android.view.KeyEvent.ACTION_DOWN &&
             (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
