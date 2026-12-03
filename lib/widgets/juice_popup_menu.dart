@@ -67,6 +67,7 @@ Future<T?> showJuicePopupMenu<T>({
   bool anchorAtTouch = false,
   bool keepFocus = false,
   bool anchorTop = false,
+  bool centered = false,
 }) {
   if (items.isEmpty) return Future<T?>.value();
 
@@ -107,22 +108,42 @@ Future<T?> showJuicePopupMenu<T>({
       juicePopupItemHeight * (items.length + (title == null ? 0 : 1));
 
   final overlaySize = overlay.size;
-  // 溢出菜单（原版 `MenuPopupWindow`）右对齐锚点；长按上下文菜单是 Android 的
-  // 浮动菜单，底色框左上角就落在触点上（实测：底色框左边缘 266px 正好等于
-  // 触点 x，顶边等于触点 y，行高同为 48dp，宽度仍是「最宽文案 + 左右各 16dp」）。
-  final left = (anchorAtTouch ? anchor.left : anchor.right - _rightInset - width)
-      .clamp(0.0, math.max(0.0, overlaySize.width - width))
-      .toDouble();
-  // `anchorTop`：菜单贴屏幕最顶端（状态栏下沿）显示。
-  //
-  // 终端页的上下文菜单必须这样放：输入法弹着时，屏幕上大半被 IME 占掉，
-  // 菜单若还贴着触点往下排，下面几项就会被键盘盖住（用户实测 record3.mp4：
-  // "弹出的菜单显示不全被输入键盘遮挡，必须最顶端显示"）。
-  final top = anchorTop
-      ? MediaQuery.paddingOf(context).top
-      : anchor.top
-          .clamp(0.0, math.max(0.0, overlaySize.height - height))
-          .toDouble();
+  final statusTop = MediaQuery.paddingOf(context).top;
+  final imeBottom = MediaQuery.viewInsetsOf(context).bottom;
+
+  // 三种摆法：
+  // * `centered`：**对话框式**上下文菜单（原版 JuiceSSH 长按菜单，用户实测图1）——
+  //   宽菜单水平居中、垂直居中于「状态栏下、键盘上」的可用区，背景加暗色遮罩，
+  //   观感是模态窗口。我们之前的"贴触点 / 贴顶"窄菜单与它差得远（图2）。
+  // * `anchorTop`：贴屏幕最顶端（状态栏下沿）。
+  // * 默认：溢出菜单右对齐锚点、长按菜单左上角落在触点上。
+  final double menuWidth;
+  final double menuLeft;
+  final double menuTop;
+  if (centered) {
+    menuWidth = math.max(
+      juicePopupMinWidth,
+      math.min(overlaySize.width * 0.82, 360.0),
+    );
+    menuLeft = ((overlaySize.width - menuWidth) / 2)
+        .clamp(0.0, math.max(0.0, overlaySize.width - menuWidth))
+        .toDouble();
+    final avail = overlaySize.height - statusTop - imeBottom;
+    menuTop = statusTop +
+        ((avail - height) / 2)
+            .clamp(8.0, math.max(8.0, avail - height - 8))
+            .toDouble();
+  } else {
+    menuWidth = width;
+    menuLeft = (anchorAtTouch ? anchor.left : anchor.right - _rightInset - width)
+        .clamp(0.0, math.max(0.0, overlaySize.width - width))
+        .toDouble();
+    menuTop = anchorTop
+        ? statusTop
+        : anchor.top
+            .clamp(0.0, math.max(0.0, overlaySize.height - height))
+            .toDouble();
+  }
 
   Widget buildMenu(void Function(T? value) onPick) {
     return Material(
@@ -182,10 +203,11 @@ Future<T?> showJuicePopupMenu<T>({
   if (keepFocus) {
     return _showOverlayPopup<T>(
       context: context,
-      left: left,
-      top: top,
-      width: width,
+      left: menuLeft,
+      top: menuTop,
+      width: menuWidth,
       height: height,
+      dimBackground: centered,
       buildMenu: buildMenu,
     );
   }
@@ -203,9 +225,9 @@ Future<T?> showJuicePopupMenu<T>({
     builder: (dialogContext) => Stack(
       children: [
         Positioned(
-          left: left,
-          top: top,
-          width: width,
+          left: menuLeft,
+          top: menuTop,
+          width: menuWidth,
           height: height,
           child: buildMenu(
             (value) => Navigator.of(dialogContext).pop<T>(value),
@@ -219,12 +241,14 @@ Future<T?> showJuicePopupMenu<T>({
 /// @brief 用 Overlay 承载弹出菜单（不 push 路由、不抢焦点）。
 ///
 /// 几何与 `showJuicePopupMenu` 完全一致，区别只有"不改变焦点/键盘状态"。
+/// [dimBackground] 为 true 时铺一层暗色遮罩（对话框式菜单的模态观感）。
 Future<T?> _showOverlayPopup<T>({
   required BuildContext context,
   required double left,
   required double top,
   required double width,
   required double height,
+  required bool dimBackground,
   required Widget Function(void Function(T? value) onPick) buildMenu,
 }) {
   final completer = Completer<T?>();
@@ -241,11 +265,15 @@ Future<T?> _showOverlayPopup<T>({
   entry = OverlayEntry(
     builder: (ctx) => Stack(
       children: [
-        // 透明 barrier：点空白关闭菜单，且不会把点击透传给终端。
+        // barrier：点空白关闭菜单，且不会把点击透传给终端。
+        // 对话框式菜单（centered）铺一层暗色遮罩，原版观感就是"底下的内容整体变暗"。
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () => close(null),
+            child: dimBackground
+                ? const ColoredBox(color: Color(0x52000000))
+                : const SizedBox.shrink(),
           ),
         ),
         Positioned(

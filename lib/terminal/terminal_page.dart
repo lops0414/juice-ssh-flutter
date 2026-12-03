@@ -1184,9 +1184,10 @@ class _TerminalPageState extends State<TerminalPage>
       // 终端菜单**不夺焦点**：长按只是弹菜单，输入法状态必须保持原样
       // （用户实测 record3.mp4：长按弹菜单把键盘收起来了）。
       keepFocus: true,
-      // 贴屏幕最顶端显示：键盘弹着时触点附近的菜单会被 IME 盖住下半截，
-      // 用户要求"必须最顶端显示"（record3.mp4 第二个问题）。
-      anchorTop: true,
+      // 对话框式：水平/垂直居中于「状态栏下、键盘上」的可用区，背景加暗色遮罩。
+      // 原版 JuiceSSH 的长按菜单就是这个观感（用户实测图1：中间弹出、底下整体
+      // 变暗、像模态窗口）；我们之前的"贴触点 / 贴顶"窄菜单与它差得远（图2）。
+      centered: true,
       title: s('terminal'),
       items: [
         for (final entry in const <(String, String)>[
