@@ -43,7 +43,6 @@ class MainActivity : FlutterActivity() {
      * 原版实拍里菜单就是压在输入键盘上沿、键盘仍弹着。
      */
     private var pendingMenuResult: MethodChannel.Result? = null
-    private var menuPopup: android.widget.PopupWindow? = null
     private var menuDimView: android.view.View? = null
 
     private fun showNativeContextMenu(
@@ -117,75 +116,59 @@ class MainActivity : FlutterActivity() {
             ),
         )
 
-        menuPopup = android.widget.PopupWindow(
-            dim,
+        android.util.Log.i("JuiceSshMenu", "show overlay items=${labels.size}")
+        // 不用 PopupWindow：它的窗口被限制在状态栏/导航栏以内，遮罩顶部会
+        // 露出一条没变暗的区域（用户实测观感不合格）。直接用 WindowManager
+        // 加一个应用子窗口，`FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`
+        // 让它铺满整个屏幕（含状态栏）：遮罩、面板一起显示在输入法键盘之上，
+        // 键盘保持弹着（`FLAG_NOT_FOCUSABLE` 不抢焦点）。
+        val wm = getSystemService(android.content.Context.WINDOW_SERVICE)
+            as android.view.WindowManager
+        val params = android.view.WindowManager.LayoutParams(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            false,
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            android.graphics.PixelFormat.TRANSLUCENT,
         ).apply {
-            // **不抢焦点**：focusable=false 时 PopupWindow 不接管键盘焦点，
-            // 输入法保持弹着（原版实拍里菜单出现时键盘还在）。触摸仍由
-            // `isTouchable`（默认 true）接收，菜单项照样可点。
-            isFocusable = false
-            isOutsideTouchable = false
-            setOnDismissListener {
-                val r = pendingMenuResult
-                pendingMenuResult = null
-                r?.success(null)
-                menuPopup = null
-            }
+            token = window?.decorView?.windowToken
         }
-        android.util.Log.i("JuiceSshMenu", "show popup items=${labels.size}")
-        menuPopup = android.widget.PopupWindow(
-            dim,
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            false,
-        ).apply {
-            // **不抢焦点**：focusable=false 时 PopupWindow 不接管键盘焦点，
-            // 输入法保持弹着（原版实拍里菜单出现时键盘还在）。触摸仍由
-            // `isTouchable`（默认 true）接收，菜单项照样可点。
-            isFocusable = false
-            isOutsideTouchable = false
-            setOnDismissListener {
-                val r = pendingMenuResult
-                pendingMenuResult = null
-                r?.success(null)
-                menuPopup = null
-                menuDimView = null
-            }
-        }
-        menuDimView = dim
         // 出场过渡（对齐原版：遮罩是渐显的，不是瞬间出现）：
         // 遮罩 0 → 1 淡入，面板同时轻微放大 + 淡入。
         dim.alpha = 0f
         panel.alpha = 0f
         panel.scaleX = 0.96f
         panel.scaleY = 0.96f
-        menuPopup?.showAtLocation(
-            decor,
-            android.view.Gravity.CENTER,
-            0,
-            0,
-        )
+        try {
+            wm.addView(dim, params)
+        } catch (e: Exception) {
+            android.util.Log.e("JuiceSshMenu", "addView failed: $e")
+            val r = pendingMenuResult
+            pendingMenuResult = null
+            r?.success(null)
+            return
+        }
+        menuDimView = dim
         dim.animate().alpha(1f).setDuration(160).start()
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start()
     }
 
     private fun dismissMenuPopup() {
-        val popup = menuPopup
         val dim = menuDimView
-        menuPopup = null
         menuDimView = null
-        if (popup == null) return
-        if (dim != null && popup.isShowing) {
-            // 出场淡出（120ms），与出场渐显对称；结束再真正 dismiss。
-            dim.animate().alpha(0f).setDuration(120).withEndAction {
-                if (popup.isShowing) popup.dismiss()
-            }.start()
-        } else {
-            popup.dismiss()
-        }
+        if (dim == null) return
+        val wm = getSystemService(android.content.Context.WINDOW_SERVICE)
+            as android.view.WindowManager
+        // 出场淡出（120ms），与出场渐显对称；结束再真正移除窗口。
+        dim.animate().alpha(0f).setDuration(120).withEndAction {
+            try {
+                wm.removeViewImmediate(dim)
+            } catch (_: Exception) {
+                // 窗口已被系统移除等情况，忽略。
+            }
+        }.start()
     }
 
     override fun onCreateContextMenu(
