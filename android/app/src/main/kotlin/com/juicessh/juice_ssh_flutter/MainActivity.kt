@@ -44,6 +44,7 @@ class MainActivity : FlutterActivity() {
      */
     private var pendingMenuResult: MethodChannel.Result? = null
     private var menuPopup: android.widget.PopupWindow? = null
+    private var menuDimView: android.view.View? = null
 
     private fun showNativeContextMenu(
         title: String,
@@ -135,17 +136,56 @@ class MainActivity : FlutterActivity() {
             }
         }
         android.util.Log.i("JuiceSshMenu", "show popup items=${labels.size}")
+        menuPopup = android.widget.PopupWindow(
+            dim,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            false,
+        ).apply {
+            // **不抢焦点**：focusable=false 时 PopupWindow 不接管键盘焦点，
+            // 输入法保持弹着（原版实拍里菜单出现时键盘还在）。触摸仍由
+            // `isTouchable`（默认 true）接收，菜单项照样可点。
+            isFocusable = false
+            isOutsideTouchable = false
+            setOnDismissListener {
+                val r = pendingMenuResult
+                pendingMenuResult = null
+                r?.success(null)
+                menuPopup = null
+                menuDimView = null
+            }
+        }
+        menuDimView = dim
+        // 出场过渡（对齐原版：遮罩是渐显的，不是瞬间出现）：
+        // 遮罩 0 → 1 淡入，面板同时轻微放大 + 淡入。
+        dim.alpha = 0f
+        panel.alpha = 0f
+        panel.scaleX = 0.96f
+        panel.scaleY = 0.96f
         menuPopup?.showAtLocation(
             decor,
             android.view.Gravity.CENTER,
             0,
             0,
         )
+        dim.animate().alpha(1f).setDuration(160).start()
+        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start()
     }
 
     private fun dismissMenuPopup() {
-        menuPopup?.dismiss()
+        val popup = menuPopup
+        val dim = menuDimView
         menuPopup = null
+        menuDimView = null
+        if (popup == null) return
+        if (dim != null && popup.isShowing) {
+            // 出场淡出（120ms），与出场渐显对称；结束再真正 dismiss。
+            dim.animate().alpha(0f).setDuration(120).withEndAction {
+                if (popup.isShowing) popup.dismiss()
+            }.start()
+        } else {
+            popup.dismiss()
+        }
     }
 
     override fun onCreateContextMenu(
