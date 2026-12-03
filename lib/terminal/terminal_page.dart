@@ -1218,6 +1218,9 @@ class _TerminalPageState extends State<TerminalPage>
   /// 已删除，终端页的 chrome 与原版一致（原版终端页只有长按菜单，没有溢出菜单）。
   Future<void> _showTerminalMenu({Offset? at, Offset? local}) async {
     _contextMenuOpen = true;
+    // 菜单以 Overlay 承载（`keepFocus: true`），**不收起键盘**：原版实拍
+    // （用户相机图）里键盘一直弹着、菜单面板压在键盘上沿——菜单完整可见，
+    // 底部紧贴键盘上沿。位置由 `showJuicePopupMenu(centered:)` 负责。
     final action = await _showContextMenu(at);
     _contextMenuOpen = false;
 

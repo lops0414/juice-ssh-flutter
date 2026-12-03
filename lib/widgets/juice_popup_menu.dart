@@ -104,17 +104,20 @@ Future<T?> showJuicePopupMenu<T>({
     juicePopupMinWidth,
     widest + juicePopupHorizontalPadding * 2,
   );
-  final height =
-      juicePopupItemHeight * (items.length + (title == null ? 0 : 1));
+  // 对话框式菜单行高收紧到 44dp：终端菜单 9 行，48dp×9=432dp 已经比
+  // 「键盘弹起后的可用高度」还高（真机 1080×2376、键盘约 1100px 时只剩约 425dp），
+  // 菜单会压到键盘上沿之下。44dp×9=396dp 能完整落在键盘上方，视觉上"压在键盘上沿"。
+  final itemHeight = centered ? 44.0 : juicePopupItemHeight;
+  final height = itemHeight * (items.length + (title == null ? 0 : 1));
 
   final overlaySize = overlay.size;
   final statusTop = MediaQuery.paddingOf(context).top;
-  final imeBottom = MediaQuery.viewInsetsOf(context).bottom;
 
   // 三种摆法：
   // * `centered`：**对话框式**上下文菜单（原版 JuiceSSH 长按菜单，用户实测图1）——
-  //   宽菜单水平居中、垂直居中于「状态栏下、键盘上」的可用区，背景加暗色遮罩，
-  //   观感是模态窗口。我们之前的"贴触点 / 贴顶"窄菜单与它差得远（图2）。
+  //   宽菜单、**始终以整个屏幕居中**（不按键盘缩减后的可视区算），背景加暗色
+  //   遮罩，观感是模态窗口。用户 2026-12-03 明确要求："弹出窗口始终手机屏幕居中，
+  //   不受输入键盘缩减计算可视区"。
   // * `anchorTop`：贴屏幕最顶端（状态栏下沿）。
   // * 默认：溢出菜单右对齐锚点、长按菜单左上角落在触点上。
   final double menuWidth;
@@ -128,11 +131,19 @@ Future<T?> showJuicePopupMenu<T>({
     menuLeft = ((overlaySize.width - menuWidth) / 2)
         .clamp(0.0, math.max(0.0, overlaySize.width - menuWidth))
         .toDouble();
-    final avail = overlaySize.height - statusTop - imeBottom;
-    menuTop = statusTop +
-        ((avail - height) / 2)
-            .clamp(8.0, math.max(8.0, avail - height - 8))
-            .toDouble();
+    // 默认按**整个屏幕**居中（用户 2026-12-03 明确要求："弹出窗口始终手机屏幕居中"）。
+    final centeredTop = (overlaySize.height - height) / 2;
+    // 但菜单必须**完整可见**：输入法（IME）是系统层窗口，Flutter 的 Overlay 画不到
+    // 它上面去，所以"凌驾于键盘之上"在原版里等价于——菜单整体落在键盘上沿以上。
+    // 原版是 `windowSoftInputMode=adjustResize` + 系统 ContextMenu，菜单本来就在
+    // 缩小后的窗口里完整显示；这里等价处理：居中会压到键盘时向上收，直到底部
+    // 贴住键盘上沿（留 8 的呼吸位）。键盘没弹时 ime=0，就是纯屏幕居中。
+    final ime = MediaQuery.viewInsetsOf(context).bottom;
+    final maxTop = overlaySize.height - ime - height - 8;
+    menuTop = math
+        .min(centeredTop, maxTop)
+        .clamp(0.0, math.max(0.0, overlaySize.height - height))
+        .toDouble();
   } else {
     menuWidth = width;
     menuLeft = (anchorAtTouch ? anchor.left : anchor.right - _rightInset - width)
@@ -166,7 +177,7 @@ Future<T?> showJuicePopupMenu<T>({
           // 与克隆一致）。
           if (title != null)
             SizedBox(
-              height: juicePopupItemHeight,
+              height: itemHeight,
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: juicePopupHorizontalPadding,
@@ -187,6 +198,7 @@ Future<T?> showJuicePopupMenu<T>({
             _JuicePopupEntry<T>(
               item: item,
               style: style,
+              height: itemHeight,
               onTap: () => onPick(item.value),
             ),
         ],
@@ -309,13 +321,14 @@ Rect juiceContextMenuAnchor(BuildContext context) {
   );
 }
 
-/// @brief 弹出菜单里的一行：48dp 高、整行可点。
+/// @brief 弹出菜单里的一行：默认 48dp 高、整行可点。
 class _JuicePopupEntry<T> extends StatelessWidget {
   /// @brief 用菜单项、文字样式与点击回调构造菜单里的一行。
   const _JuicePopupEntry({
     required this.item,
     required this.style,
     required this.onTap,
+    this.height = juicePopupItemHeight,
   });
 
   /// @brief 本行对应的菜单项。
@@ -324,12 +337,14 @@ class _JuicePopupEntry<T> extends StatelessWidget {
   final TextStyle style;
   /// @brief 点击本行的回调。
   final VoidCallback onTap;
+  /// @brief 行高（对话框式菜单会收紧到 44dp）。
+  final double height;
 
-  /// @brief 构建 48dp 高的菜单行。
+  /// @brief 构建一行菜单。
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: juicePopupItemHeight,
+      height: height,
       child: InkWell(
         onTap: onTap,
         child: Padding(
