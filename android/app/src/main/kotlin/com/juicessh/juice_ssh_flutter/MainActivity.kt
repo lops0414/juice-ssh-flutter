@@ -106,6 +106,22 @@ class MainActivity : FlutterActivity() {
                 r?.success(null)
                 dismissMenuPopup()
             }
+            // 窗口是 focusable（FLAG_ALT_FOCUSABLE_IM），BACK 先到本窗口；
+            // 面板自身没有输入框，必须在这里消费返回键，否则 BACK 会被丢弃
+            // （实测按了没反应）。
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                    if (event.action == android.view.KeyEvent.ACTION_UP) {
+                        val r = pendingMenuResult
+                        pendingMenuResult = null
+                        r?.success(null)
+                        dismissMenuPopup()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         }
         val width = (resources.displayMetrics.widthPixels * 0.86f).toInt()
         dim.addView(
@@ -129,7 +145,15 @@ class MainActivity : FlutterActivity() {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
-            // 保持 NOT_FOCUSABLE：窗口不抢输入法焦点（键盘弹着时菜单照常显示）。
+            // 保持 NOT_FOCUSABLE：窗口不抢输入法焦点，键盘弹着时菜单照常显示。
+            //
+            // 已知限制（2050/2051 实测）：为了让**第一次**返回就关菜单，试过
+            // `FLAG_ALT_FOCUSABLE_IM`（窗口可聚焦、不隐藏 IME）并给遮罩层加了
+            // OnKeyListener + requestFocus，但 BACK 到不了该 View（panel 窗口
+            // 没有 Activity 的 Window.Callback），按键被直接丢弃。可选的另一条路
+            // 是 focusable=true，但实测会让输入法收起（键盘状态被改变）。
+            // 当前取舍：保住键盘状态；菜单打开时返回键不会跳去弹退出对话框，
+            // 首次返回可能被输入法吃掉（收键盘），再次返回才关菜单。
             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -153,6 +177,9 @@ class MainActivity : FlutterActivity() {
             return
         }
         menuDimView = dim
+        // 让面板里的这层 View 拿到窗口焦点，才能收到 BACK（OnKeyListener）。
+        dim.isFocusable = true
+        dim.requestFocus()
         // 状态栏区域：系统状态栏窗口始终压在最上层，应用子窗口即使铺到 y=0
         // 也盖不住它（实测状态栏仍是终端底色 (37,78,89)）。所以直接把系统
         // 状态栏底色刷成与遮罩相同的半透明黑，视觉上与遮罩连成一片；关闭时
